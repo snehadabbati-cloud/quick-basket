@@ -46,7 +46,7 @@ async function expectError(name, fn, code) {
       }
     }
     // Idempotency: the two new migrations must survive a second run.
-    for (const f of files.filter(f => f.startsWith('20261127'))) {
+    for (const f of files.filter(f => f >= '20261127')) {
       await db.query(fs.readFileSync(path.join(MIG_DIR, f), 'utf8'));
     }
     ok('New migrations are re-runnable (applied twice without error)', true);
@@ -224,39 +224,39 @@ async function expectError(name, fn, code) {
     let m = await V('VAR-1-2');
     ok('Placed: milk 1 L shelf 30, reserved 3', m.stock_quantity === 30 && m.reserved_quantity === 3);
     // Rider pickup, exactly as the Rider app writes it
-    await setStatus(null, o3.id, `delivery_stage = 'picked_up', picked_up_at = NOW(), order_status = 'out_for_delivery'`);
+    await setStatus(staff, o3.id, `delivery_stage = 'picked_up', picked_up_at = NOW(), order_status = 'out_for_delivery'`);
     m = await V('VAR-1-2');
     ok('Rider pickup: shelf 27, reserved 0', m.stock_quantity === 27 && m.reserved_quantity === 0);
-    await setStatus(null, o3.id, `order_status = 'delivered', delivered_at = NOW()`);
+    await setStatus(staff, o3.id, `order_status = 'delivered', delivered_at = NOW()`);
     m = await V('VAR-1-2');
     ok('Delivered afterwards: no second deduction', m.stock_quantity === 27 && m.reserved_quantity === 0);
 
     const o4 = await order(customers[6], [{ variant_id: milkV.id, quantity: 2 }], { item_total: 108 });
-    await setStatus(customers[6], o4.id, `order_status = 'cancelled', cancelled_by = 'customer'`);
+    await as(customers[6], `SELECT public.cancel_my_order($1, 'Changed my mind')`, [o4.id]);
     m = await V('VAR-1-2');
     ok('Cancelled before pickup: reservation released', m.stock_quantity === 27 && m.reserved_quantity === 0);
-    await setStatus(null, o4.id, `cancellation_reason = 'again'`);
-    await setStatus(null, o4.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o4.id, `cancellation_reason = 'again'`);
+    await setStatus(staff, o4.id, `order_status = 'cancelled'`);
     ok('Cancelling twice changes nothing', (await V('VAR-1-2')).reserved_quantity === 0 && (await V('VAR-1-2')).stock_quantity === 27);
-    await setStatus(null, o4.id, `order_status = 'placed'`);
+    await setStatus(staff, o4.id, `order_status = 'placed'`);
     m = await V('VAR-1-2');
     ok('Undo cancel: stock reserved again', m.reserved_quantity === 2);
-    await setStatus(null, o4.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o4.id, `order_status = 'cancelled'`);
 
     // undo refused when stock is gone
     const butter = await V('VAR-10-2');
     const o5 = await order(customers[7], [{ variant_id: butter.id, quantity: 30 }], { item_total: 30 * 260 });
-    await setStatus(null, o5.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o5.id, `order_status = 'cancelled'`);
     const o6 = await order(customers[8], [{ variant_id: butter.id, quantity: 29 }], { item_total: 29 * 260 });
     await expectError('Undo cancel is refused when the stock was sold meanwhile', async () =>
-      setStatus(null, o5.id, `order_status = 'placed'`), 'INSUFFICIENT_STOCK');
+      setStatus(staff, o5.id, `order_status = 'placed'`), 'INSUFFICIENT_STOCK');
     ok('…and the order stays cancelled', (await db.query(`SELECT order_status FROM orders WHERE id = $1`, [o5.id])).rows[0].order_status === 'cancelled');
 
     // cancel after pickup -> no automatic restock
     const eggs = await V('VAR-2-2');
     const o7 = await order(customers[9], [{ variant_id: eggs.id, quantity: 2 }], { item_total: 238 });
-    await setStatus(null, o7.id, `delivery_stage = 'picked_up', picked_up_at = NOW(), order_status = 'out_for_delivery'`);
-    await setStatus(null, o7.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o7.id, `delivery_stage = 'picked_up', picked_up_at = NOW(), order_status = 'out_for_delivery'`);
+    await setStatus(staff, o7.id, `order_status = 'cancelled'`);
     let e = await V('VAR-2-2');
     ok('Cancelled after pickup: NOT restocked automatically', e.stock_quantity === 16 && e.reserved_quantity === 0);
     const awaiting = (await db.query(`SELECT count(*)::int n FROM inventory_movements WHERE order_id = $1 AND movement_type = 'awaiting_return'`, [o7.id])).rows[0].n;
@@ -271,9 +271,9 @@ async function expectError(name, fn, code) {
     // shared pool return converts packs -> grams
     await adjust(staff, { type: 'received', qty: 5000, product: (await P('VAR-9-2')).id, note: 'Onion delivery' });
     const o8 = await order(customers[10], [{ variant_id: v92.id, quantity: 1 }], { item_total: 65 });
-    await setStatus(null, o8.id, `picked_up_at = NOW(), order_status = 'out_for_delivery'`);
+    await setStatus(staff, o8.id, `picked_up_at = NOW(), order_status = 'out_for_delivery'`);
     const poolAfterPickup = (await P('VAR-9-2')).shared_stock;
-    await setStatus(null, o8.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o8.id, `order_status = 'cancelled'`);
     await adjust(staff, { type: 'returned', qty: 1, item: (await items(o8.id))[0].id });
     ok('Returned 2 kg onion pack goes back into the pool as 2000 g', (await P('VAR-9-2')).shared_stock === poolAfterPickup + 2000);
 
@@ -281,9 +281,10 @@ async function expectError(name, fn, code) {
     const tea = await V('VAR-16-1');
     const o9 = await order(customers[11], [{ variant_id: tea.id, quantity: 2 }], { item_total: 558, payment_method: 'upi', payment_status: 'pending' });
     ok('Online order holds 2 packs of tea', (await V('VAR-16-1')).reserved_quantity === 2);
-    await setStatus(null, o9.id, `payment_status = 'failed'`);
+    // Payment status comes from the payment server (service role), not a client.
+    await db.query(`UPDATE orders SET payment_status = 'failed' WHERE id = $1`, [o9.id]);
     ok('Payment failed: reservation released', (await V('VAR-16-1')).reserved_quantity === 0);
-    await setStatus(null, o9.id, `order_status = 'cancelled'`);
+    await setStatus(staff, o9.id, `order_status = 'cancelled'`);
     ok('Cancelling the failed order afterwards releases nothing twice', (await V('VAR-16-1')).reserved_quantity === 0 && (await V('VAR-16-1')).stock_quantity === 45);
 
     // ------------------------------------------------------------ adjustments
@@ -307,6 +308,148 @@ async function expectError(name, fn, code) {
        adj.map(h => `${h.movement_type} ${h.quantity} ${h.unit} (${h.base_quantity} ${h.base_unit}) ${h.previous_quantity}→${h.new_quantity}`).join('; '));
 
     // ------------------------------------------------------------ global invariants
+    // ------------------------------------------------------------ Phase 0: order security
+    console.log('\n8. Phase 0: order security');
+    {
+    const custA = customers[20], custB = customers[21];
+    const riderUserA = await mkUser(null, '+919876543210');   // Ramesh: signs in with his registered number
+    const riderUserB = await mkUser(null, '+919876543211');   // Suresh
+    const strangerSamePhone = await mkUser(null, '+91-98765-43210'); // same digits, different login
+    const notARider = await mkUser(null, '+919999999999');
+    // Staff register the partners (as the Admin Panel does).
+    const addRider = (name, phone) => as(staff,
+      `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ($1, $2, 'TS 08 AB 1234') RETURNING id`, [name, phone])
+      .then(r => r.rows[0].id);
+    const riderA = await addRider('Ramesh Kumar', '+91 98765 43210');
+    const riderB = await addRider('Suresh Reddy', '+91 98765 43211');
+    const milkS = await V('VAR-1-1');
+    const placeA = () => order(custA, [{ variant_id: milkS.id, quantity: 1 }], { item_total: Number(milkS.selling_price) });
+    const ordA = await placeA();
+    const assign = (orderId, riderId, name) => as(staff,
+      `UPDATE orders SET rider_id = $2, rider_name = $3, order_status = 'partner_assigned', delivery_stage = 'assigned', assigned_at = NOW() WHERE id = $1`,
+      [orderId, riderId, name]);
+
+    // Reading orders
+    ok('Anon cannot read any order', (await as(null, `SELECT count(*)::int n FROM orders`)).rows[0].n === 0);
+    const seenByA = (await as(custA, `SELECT user_id FROM orders`)).rows;
+    ok('A customer reads only their own orders', seenByA.length >= 1 && seenByA.every(r => r.user_id === custA), `${seenByA.length} visible`);
+    ok('Another customer cannot read that order',
+       (await as(custB, `SELECT count(*)::int n FROM orders WHERE id = $1`, [ordA.id])).rows[0].n === 0);
+    ok('Staff read every order', (await as(staff, `SELECT count(*)::int n FROM orders`)).rows[0].n ===
+       (await db.query(`SELECT count(*)::int n FROM orders`)).rows[0].n);
+    await expectError('Anon cannot use the rider order view', async () => as(null, `SELECT * FROM rider_orders_view`), 'permission denied');
+    ok('A customer sees nothing in the rider order view', (await as(custA, `SELECT count(*)::int n FROM rider_orders_view`)).rows[0].n === 0);
+
+    // Placing and changing orders
+    await expectError('Placing an order requires sign-in', async () =>
+      order(null, [{ variant_id: milkS.id, quantity: 1 }], { item_total: Number(milkS.selling_price) }), 'permission denied');
+    const spoof = await order(custA, [{ variant_id: milkS.id, quantity: 1 }], { item_total: Number(milkS.selling_price), user_id: custB });
+    ok('The order owner is the signed-in user, never a client-supplied id', spoof.user_id === custA);
+    await expectError('Customers cannot insert orders directly', async () =>
+      as(custA, `INSERT INTO orders (order_number, user_id, store_id, item_total, grand_total, payment_method)
+                 SELECT 'HACK-1', $1, id, 1, 1, 'cod' FROM stores LIMIT 1`, [custA]), 'row-level security');
+    const ownEdit = await as(custA, `UPDATE orders SET grand_total = 1, order_status = 'delivered' WHERE id = $1`, [ordA.id]);
+    ok('A customer cannot edit their order directly (total, status)', ownEdit.rowCount === 0);
+    await expectError('Staff cannot change an order total', async () =>
+      as(staff, `UPDATE orders SET grand_total = 1 WHERE id = $1`, [ordA.id]), 'ORDER_FIELD_PROTECTED');
+    await expectError('Staff cannot change the delivery OTP', async () =>
+      as(staff, `UPDATE orders SET delivery_otp = '0000' WHERE id = $1`, [ordA.id]), 'ORDER_FIELD_PROTECTED');
+    await expectError('Staff cannot mark a payment captured', async () =>
+      as(staff, `UPDATE orders SET payment_status = 'captured' WHERE id = $1`, [ordA.id]), 'ORDER_FIELD_PROTECTED');
+    await expectError('Customers cannot write status history directly', async () =>
+      as(custA, `INSERT INTO order_status_history (order_id, new_status) VALUES ($1, 'delivered')`, [ordA.id]), 'row-level security');
+
+    // Customer cancellation
+    await expectError('A customer cannot cancel someone else\'s order', async () =>
+      as(custB, `SELECT cancel_my_order($1)`, [ordA.id]), 'NOT_YOUR_ORDER');
+    const cancelMe = await placeA();
+    const shelfBefore = (await V('VAR-1-1')).reserved_quantity;
+    const cancelled = (await as(custA, `SELECT cancel_my_order($1, 'Ordered by mistake') AS o`, [cancelMe.id])).rows[0].o;
+    ok('A customer cancels their own order within 60 s; stock released, OTP not returned',
+       cancelled.order_status === 'cancelled' && cancelled.cancelled_by === 'customer' && !('delivery_otp' in cancelled)
+       && (await V('VAR-1-1')).reserved_quantity === shelfBefore - 1);
+    const late = await placeA();
+    await db.query(`UPDATE orders SET created_at = NOW() - INTERVAL '5 minutes' WHERE id = $1`, [late.id]);
+    await expectError('After the 60 s window the customer cannot cancel', async () =>
+      as(custA, `SELECT cancel_my_order($1)`, [late.id]), 'CANCEL_WINDOW_CLOSED');
+    const hist = (await as(custA, `SELECT new_status::text s, notes FROM order_status_history WHERE order_id = $1 ORDER BY created_at, id`, [cancelMe.id])).rows;
+    ok('Status history is written by the database (placed -> cancelled, with reason)',
+       hist.length === 2 && hist[0].s === 'placed' && hist[1].s === 'cancelled' && hist[1].notes === 'Ordered by mistake',
+       hist.map(h => h.s).join(' -> '));
+    ok('Another customer cannot read that history',
+       (await as(custB, `SELECT count(*)::int n FROM order_status_history WHERE order_id = $1`, [cancelMe.id])).rows[0].n === 0);
+
+    // Rider identity
+    const lookup = (await as(null, `SELECT rider_lookup('98765 43210') AS r`)).rows[0].r;
+    ok('Before sign-in, a number check reveals only "registered" and a first name',
+       lookup.registered === true && lookup.first_name === 'Ramesh' && Object.keys(lookup).length === 2);
+    ok('An unknown number is reported as not registered', (await as(null, `SELECT rider_lookup('9000000000') AS r`)).rows[0].r.registered === false);
+    ok('Anon cannot read the riders table', (await as(null, `SELECT count(*)::int n FROM delivery_partners`)).rows[0].n === 0);
+    ok('Customers cannot read riders (phones stay private)', (await as(custA, `SELECT count(*)::int n FROM delivery_partners`)).rows[0].n === 0);
+    await expectError('A non-rider number cannot link to a rider', async () =>
+      as(notARider, `SELECT link_rider_account()`), 'NOT_A_RIDER');
+    const linkedA = (await as(riderUserA, `SELECT link_rider_account() AS r`)).rows[0].r;
+    await as(riderUserB, `SELECT link_rider_account()`);
+    ok('A rider\'s verified phone links their login to their partner record', linkedA.id === riderA && linkedA.user_id === riderUserA);
+    await expectError('Another login with the same digits cannot take over that rider', async () =>
+      as(strangerSamePhone, `SELECT link_rider_account()`), 'RIDER_ALREADY_LINKED');
+    const ownRows = (await as(riderUserA, `SELECT id FROM delivery_partners`)).rows;
+    ok('A rider reads only their own partner record', ownRows.length === 1 && ownRows[0].id === riderA);
+    await expectError('Customers cannot add riders', async () =>
+      as(custA, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('x', '+911111111111', 'x')`), 'row-level security');
+
+    // Rider access to orders
+    await assign(ordA.id, riderA, 'Ramesh Kumar');
+    const viewA = (await as(riderUserA, `SELECT * FROM rider_orders_view`)).rows;
+    ok('The assigned rider sees the order in their view, without the delivery OTP',
+       viewA.length === 1 && viewA[0].id === ordA.id && !('delivery_otp' in viewA[0]));
+    ok('Another rider cannot see it', (await as(riderUserB, `SELECT count(*)::int n FROM rider_orders_view`)).rows[0].n === 0);
+    ok('Riders cannot read the orders table itself (where the OTP lives)',
+       (await as(riderUserA, `SELECT count(*)::int n FROM orders`)).rows[0].n === 0);
+    ok('The assigned rider can read the order\'s items; another rider cannot',
+       (await as(riderUserA, `SELECT count(*)::int n FROM order_items WHERE order_id = $1`, [ordA.id])).rows[0].n === 1
+       && (await as(riderUserB, `SELECT count(*)::int n FROM order_items WHERE order_id = $1`, [ordA.id])).rows[0].n === 0);
+    ok('A rider cannot update the order directly',
+       (await as(riderUserA, `UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [ordA.id])).rowCount === 0);
+    await expectError('Another rider cannot advance this delivery', async () =>
+      as(riderUserB, `SELECT set_delivery_stage($1, 'accepted')`, [ordA.id]), 'NOT_ASSIGNED_TO_YOU');
+    await expectError('A customer cannot advance a delivery', async () =>
+      as(custA, `SELECT set_delivery_stage($1, 'picked_up')`, [ordA.id]), 'NOT_ASSIGNED_TO_YOU');
+    await as(riderUserA, `SELECT set_delivery_stage($1, 'accepted')`, [ordA.id]);
+    await as(riderUserA, `SELECT set_delivery_stage($1, 'reached_store')`, [ordA.id]);
+    const preShelf = (await V('VAR-1-1')).stock_quantity;
+    const picked = (await as(riderUserA, `SELECT set_delivery_stage($1, 'picked_up') AS o`, [ordA.id])).rows[0].o;
+    ok('The assigned rider marks pickup: out for delivery, and the shelf stock goes down',
+       picked.order_status === 'out_for_delivery' && picked.picked_up_at && (await V('VAR-1-1')).stock_quantity === preShelf - 1);
+
+    // Doorstep OTP
+    const otp = (await db.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [ordA.id])).rows[0].delivery_otp;
+    const byB = (await as(riderUserB, `SELECT verify_doorstep_otp($1, $2, $3) AS r`, [ordA.id, otp, riderA])).rows[0].r;
+    ok('Another rider cannot complete the delivery, even claiming the right rider id and OTP', byB.success === false);
+    const wrong = (await as(riderUserA, `SELECT verify_doorstep_otp($1, '0000') AS r`, [ordA.id])).rows[0].r;
+    ok('A wrong OTP is counted', wrong.success === false && wrong.remaining_attempts === 2);
+    const right = (await as(riderUserA, `SELECT verify_doorstep_otp($1, $2) AS r`, [ordA.id, otp])).rows[0].r;
+    const doneRow = (await db.query(`SELECT o.order_status::text s, dp.total_deliveries t FROM orders o JOIN delivery_partners dp ON dp.id = o.rider_id WHERE o.id = $1`, [ordA.id])).rows[0];
+    ok('The assigned rider completes the delivery with the right OTP', right.success === true && doneRow.s === 'delivered' && doneRow.t === 1);
+
+    // Hand back / unassign and rider status
+    const ordC = await placeA();
+    await assign(ordC.id, riderB, 'Suresh Reddy');
+    await expectError('A rider cannot hand back someone else\'s order', async () =>
+      as(riderUserA, `SELECT release_order_assignment($1)`, [ordC.id]), 'NOT_ASSIGNED_TO_YOU');
+    const back = (await as(riderUserB, `SELECT release_order_assignment($1, 'Vehicle issue') AS o`, [ordC.id])).rows[0].o;
+    ok('The assigned rider declines: order back to packed, rider details cleared',
+       back.order_status === 'packed' && back.rider_id === null && back.rider_name === null);
+    const st = (await as(riderUserA, `SELECT set_rider_status($1, 'online') AS r`, [riderA])).rows[0].r;
+    ok('A rider sets their own status', st.status === 'online');
+    await expectError('A rider cannot change another rider\'s status', async () =>
+      as(riderUserA, `SELECT set_rider_status($1, 'offline')`, [riderB]), 'NOT_AUTHORISED');
+    await expectError('Anon cannot change rider status', async () =>
+      as(null, `SELECT set_rider_status($1, 'offline')`, [riderB]), 'permission denied');
+    ok('A rider cannot edit their partner record directly (rating, deliveries)',
+       (await as(riderUserA, `UPDATE delivery_partners SET rating = 5, total_deliveries = 999 WHERE id = $1`, [riderA])).rowCount === 0);
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT

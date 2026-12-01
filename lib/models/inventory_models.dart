@@ -125,6 +125,24 @@ class InventoryException implements Exception {
         return const InventoryException('NO_CHANGE', 'That would not change the stock.');
       case 'STOCK_WRITE_FORBIDDEN':
         return const InventoryException('STOCK_WRITE_FORBIDDEN', 'Stock can only be changed through stock adjustments.');
+      // Order security (Phase 0)
+      case 'SIGN_IN_REQUIRED':
+        return const InventoryException('SIGN_IN_REQUIRED', 'Please sign in to continue.');
+      case 'NOT_YOUR_ORDER':
+        return const InventoryException('NOT_YOUR_ORDER', 'This order belongs to a different account.');
+      case 'CANCEL_WINDOW_CLOSED':
+        return const InventoryException('CANCEL_WINDOW_CLOSED',
+            'This order can no longer be cancelled here (60-second window passed). Please contact support.');
+      case 'NOT_ASSIGNED_TO_YOU':
+        return const InventoryException('NOT_ASSIGNED_TO_YOU', 'This order is not assigned to you.');
+      case 'ORDER_CLOSED':
+        return InventoryException(code, details ?? 'This order is already closed.');
+      case 'ORDER_FIELD_PROTECTED':
+        return InventoryException(code, details ?? 'That part of the order cannot be changed.');
+      case 'NOT_A_RIDER':
+        return InventoryException(code, details ?? 'This number is not registered as a Quick Basket delivery partner.');
+      case 'RIDER_ALREADY_LINKED':
+        return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
         return InventoryException(code, details ?? code);
     }
@@ -134,6 +152,9 @@ class InventoryException implements Exception {
     'INSUFFICIENT_STOCK', 'PRICE_CHANGED', 'BELOW_RESERVED', 'NOT_AUTHORISED', 'NOT_RETURNABLE',
     'NO_CHANGE', 'UNKNOWN_PRODUCT', 'INVALID_QUANTITY', 'INVALID_ADJUSTMENT', 'EMPTY_ORDER',
     'STOCK_WRITE_FORBIDDEN', 'VARIANT_REQUIRED', 'UNKNOWN_ORDER_ITEM', 'NO_ACTIVE_STORE',
+    'SIGN_IN_REQUIRED', 'NOT_YOUR_ORDER', 'CANCEL_WINDOW_CLOSED', 'NOT_ASSIGNED_TO_YOU', 'ORDER_CLOSED',
+    'ORDER_FIELD_PROTECTED', 'NOT_A_RIDER', 'RIDER_ALREADY_LINKED', 'ORDER_NOT_FOUND', 'INVALID_STAGE',
+    'INVALID_STATUS', 'UNKNOWN_RIDER',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

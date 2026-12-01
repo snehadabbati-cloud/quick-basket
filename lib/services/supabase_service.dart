@@ -1143,10 +1143,9 @@ class SupabaseService {
     }
 
     final encodedInstructions = _encodeItemsInInstructions(deliveryInstructions, items);
-    final currentAuthUser = client.auth.currentUser;
-    final effectiveUserId = (currentAuthUser != null && currentAuthUser.id.isNotEmpty)
-        ? currentAuthUser.id
-        : (_isUuid(userId) && userId != '00000000-0000-0000-0000-000000000000' ? userId : null);
+    if (client.auth.currentUser == null) {
+      throw const InventoryException('SIGN_IN_REQUIRED', 'Please sign in to place your order.');
+    }
 
     // One database transaction creates the order, its lines and the stock
     // reservations. If any item is short, nothing is saved.
@@ -1155,7 +1154,6 @@ class SupabaseService {
       final res = await client.rpc('place_order', params: {
         'p_order': {
           'order_number': orderNum,
-          if (effectiveUserId != null) 'user_id': effectiveUserId,
           'address_id': address.id,
           'item_total': double.parse(itemTotal.toStringAsFixed(2)),
           'discount_amount': couponDiscount,
@@ -1181,16 +1179,6 @@ class SupabaseService {
       throw _inventoryError(e) ?? Exception('Could not place your order. Please try again.');
     }
 
-    final newOrderId = orderRes['id'] as String;
-    try {
-      await client.from('order_status_history').insert({
-        'order_id': newOrderId,
-        'status': 'placed',
-        'new_status': 'placed',
-        'notes': 'Order placed by customer',
-      });
-    } catch (_) {}
-
     final createdOrder = OrderModel.fromJson(orderRes, items: items, address: address);
     _localOrders.insert(0, createdOrder);
     await _persistCustomOrders();
@@ -1198,6 +1186,9 @@ class SupabaseService {
     notifyInventoryChanged();
     return createdOrder;
   }
+
+  /// Turns a refusal from a database order / rider rule into a readable error.
+  InventoryException? _orderError(PostgrestException e) => _inventoryError(e);
 
   /// Turns a refusal from the database stock engine into a readable error.
   InventoryException? _inventoryError(PostgrestException e) {
@@ -2003,8 +1994,30 @@ class SupabaseService {
     String? refundStatus,
     String? paymentStatus,
   }) async {
+    // A customer cancelling their own order goes through the database rule
+    // (own order, placed/confirmed, within 60 s).
+    if (isCancelled && cancelledBy == 'customer') {
+      try {
+        await client.rpc('cancel_my_order', params: {
+          'p_order_id': cleanId,
+          'p_reason': cancellationReason,
+        });
+        notifyInventoryChanged();
+        return true;
+      } on PostgrestException catch (e) {
+        final err = _orderError(e);
+        lastOrderStatusError = err?.message ?? 'Could not cancel this order.';
+        debugPrint('[SupabaseService] cancel_my_order refused: ${e.message}');
+        return false;
+      } catch (e) {
+        lastOrderStatusError = 'Could not reach the server. Please try again.';
+        return false;
+      }
+    }
+
     final updateData = <String, dynamic>{
-      'order_status': newStatus.value,
+      // The app's "packing" stage is stored as the database's "packed".
+      'order_status': newStatus == OrderStatus.packing ? 'packed' : newStatus.value,
     };
     if (isCancelled) {
       if (cancelledBy != null) updateData['cancelled_by'] = cancelledBy;
@@ -2021,10 +2034,10 @@ class SupabaseService {
         await client.from('orders').update(updateData).or('order_number.eq.$cleanId,order_number.eq.#$cleanId');
       }
     } on PostgrestException catch (e) {
-      final inv = _inventoryError(e);
-      if (inv != null) {
-        lastOrderStatusError = inv.message;
-        debugPrint('[SupabaseService] Status change refused by stock engine: ${inv.message}');
+      final err = _orderError(e);
+      if (err != null) {
+        lastOrderStatusError = err.message;
+        debugPrint('[SupabaseService] Status change refused by the database: ${err.message}');
         return false;
       }
       debugPrint('[SupabaseService] Error updating order status in DB: $e');
@@ -2034,14 +2047,7 @@ class SupabaseService {
       return true;
     }
 
-    // Record status history in Supabase - never delete!
-    try {
-      await client.from('order_status_history').insert({
-        'order_id': cleanId,
-        'status': newStatus.value,
-        'notes': cancellationReason ?? 'Status changed to ${newStatus.displayName}',
-      });
-    } catch (_) {}
+    // Status history is recorded by the database (qb_log_order_status).
     if (isCancelled || newStatus == OrderStatus.placed || newStatus == OrderStatus.outForDelivery ||
         newStatus == OrderStatus.delivered || paymentStatus == 'failed') {
       notifyInventoryChanged();
@@ -2259,7 +2265,10 @@ class SupabaseService {
     final refundStatus = isCod ? 'none' : 'initiated';
     final paymentStatus = isCod ? 'pending' : 'refunded';
 
-    await updateOrderStatus(
+    // Stock is released by the database when the status changes. False (with
+    // lastOrderStatusError set) when the database refuses, e.g. the customer's
+    // 60-second window has passed.
+    return updateOrderStatus(
       orderId,
       OrderStatus.cancelled,
       cancellationReason: reason,
@@ -2268,8 +2277,6 @@ class SupabaseService {
       refundStatus: refundStatus,
       paymentStatus: paymentStatus,
     );
-    // Stock is released by the database when the status changes.
-    return true;
   }
 
   /// Create a new product and add it to inventory (PRD Section 6).
@@ -2530,28 +2537,30 @@ class SupabaseService {
       return List<DeliveryPartnerModel>.from(_localRiders);
     }
 
+    // Online, only real database partners count: an order assigned to a
+    // browser-only rider (e.g. the built-in test riders) never reaches the
+    // database, so that rider could never see or deliver it.
     try {
       final response = await client
           .from('delivery_partners')
           .select()
           .order('name');
       final data = response as List<dynamic>;
-      if (data.isNotEmpty) {
-        for (final json in data) {
-          final partner = DeliveryPartnerModel.fromJson(json as Map<String, dynamic>);
-          final idx = _localRiders.indexWhere((r) => r.id == partner.id);
-          if (idx == -1) {
-            _localRiders.add(partner);
-          } else {
-            _localRiders[idx] = partner;
-          }
+      _localRiders.removeWhere((r) => !_isUuid(r.id));
+      for (final json in data) {
+        final partner = DeliveryPartnerModel.fromJson(json as Map<String, dynamic>);
+        final idx = _localRiders.indexWhere((r) => r.id == partner.id);
+        if (idx == -1) {
+          _localRiders.add(partner);
+        } else {
+          _localRiders[idx] = partner;
         }
-        await _persistCustomRiders();
       }
-      return List<DeliveryPartnerModel>.from(_localRiders);
+      await _persistCustomRiders();
+      return List<DeliveryPartnerModel>.from(_localRiders.where((r) => _isUuid(r.id)));
     } catch (e) {
       debugPrint('[SupabaseService] Error fetching delivery partners from DB: $e');
-      return List<DeliveryPartnerModel>.from(_localRiders);
+      return List<DeliveryPartnerModel>.from(_localRiders.where((r) => _isUuid(r.id)));
     }
   }
 
@@ -2614,10 +2623,9 @@ class SupabaseService {
 
     if (_isInitialized) {
       try {
-        await client.from('delivery_partners').update({
-          'status': newStatus.value,
-          'updated_at': DateTime.now().toIso8601String(),
-        }).eq('id', riderId);
+        if (_isUuid(riderId)) {
+          await client.rpc('set_rider_status', params: {'p_rider_id': riderId, 'p_status': newStatus.value});
+        }
       } catch (e) {
         debugPrint('[SupabaseService] Error updating delivery partner status in DB: $e');
       }
@@ -2710,7 +2718,9 @@ class SupabaseService {
           // non-UUID ids and would make the whole update fail.
           if (_isUuid(rider.id)) 'rider_id': rider.id,
           'rider_name': rider.name,
-          'rider_phone': rider.phone,
+          // The rider's real number is never stored on the order: customers
+          // can read their order, and calls go through masking / support.
+          'rider_phone': null,
           'rider_vehicle': rider.vehicleNumber,
           'delivery_stage': 'assigned',
           'assigned_at': now.toIso8601String(),
@@ -2728,12 +2738,6 @@ class SupabaseService {
           'active_order_id': cleanId,
           'updated_at': now.toIso8601String(),
         }).eq('id', rider.id);
-
-        await client.from('order_status_history').insert({
-          'order_id': cleanId,
-          'status': 'partner_assigned',
-          'notes': 'Order assigned to delivery partner ${rider.name}',
-        });
       } catch (e) {
         debugPrint('[SupabaseService] Error assigning rider in DB: $e');
       }
@@ -2751,7 +2755,6 @@ class SupabaseService {
 
     final now = DateTime.now();
     final isOutForDelivery = stage == 'picked_up' || stage == 'out_for_delivery';
-    final targetStatus = isOutForDelivery ? OrderStatus.outForDelivery : OrderStatus.partnerAssigned;
 
     if (orderIdx != -1) {
       final current = _localOrders[orderIdx];
@@ -2765,29 +2768,13 @@ class SupabaseService {
     }
 
     if (_isInitialized) {
+      // Only the assigned rider (or staff) may move the delivery forward; the
+      // database checks it and deducts shelf stock at pickup.
       try {
-        final updateMap = <String, dynamic>{
-          'delivery_stage': stage,
-          'updated_at': now.toIso8601String(),
-        };
-        if (isOutForDelivery) {
-          updateMap['order_status'] = 'out_for_delivery';
-        }
-        if (stage == 'picked_up') {
-          updateMap['picked_up_at'] = now.toIso8601String();
-        }
-
         if (_isUuid(cleanId)) {
-          await client.from('orders').update(updateMap).eq('id', cleanId);
-        } else {
-          await client.from('orders').update(updateMap).or('order_number.eq.$cleanId,order_number.eq.#$cleanId');
+          await client.rpc('set_delivery_stage', params: {'p_order_id': cleanId, 'p_stage': stage});
+          if (isOutForDelivery) notifyInventoryChanged();
         }
-
-        await client.from('order_status_history').insert({
-          'order_id': cleanId,
-          'status': targetStatus.value,
-          'notes': 'Rider stage updated to $stage',
-        });
       } catch (e) {
         debugPrint('[SupabaseService] Error updating delivery stage in DB: $e');
       }
@@ -2804,8 +2791,6 @@ class SupabaseService {
       final cleanNum = o.orderNumber.replaceAll('#', '').trim();
       return o.id == orderId || o.id == cleanId || o.orderNumber == orderId || cleanNum == cleanId;
     });
-
-    final now = DateTime.now();
 
     // 1. Reset order assignment
     if (orderIdx != -1) {
@@ -2863,37 +2848,17 @@ class SupabaseService {
     if (countAsRejection) await _incrementRiderRejections(riderId);
 
     if (_isInitialized) {
+      // The assigned rider (declining) or staff (unassigning); the database
+      // returns the order to the packed queue and frees the rider.
       try {
-        final updateMap = <String, dynamic>{
-          'order_status': 'preparing',
-          'rider_id': null,
-          'rider_name': null,
-          'rider_phone': null,
-          'rider_vehicle': null,
-          'delivery_stage': null,
-          'assigned_at': null,
-          'updated_at': now.toIso8601String(),
-        };
-
         if (_isUuid(cleanId)) {
-          await client.from('orders').update(updateMap).eq('id', cleanId);
-        } else {
-          await client.from('orders').update(updateMap).or('order_number.eq.$cleanId,order_number.eq.#$cleanId');
+          await client.rpc('release_order_assignment', params: {
+            'p_order_id': cleanId,
+            'p_reason': countAsRejection
+                ? 'Delivery request declined by rider${reason != null ? ' ($reason)' : ''}'
+                : (reason ?? 'Rider unassigned by store'),
+          });
         }
-
-        await client.from('delivery_partners').update({
-          'status': 'online',
-          'active_order_id': null,
-          'updated_at': now.toIso8601String(),
-        }).eq('id', riderId);
-
-        await client.from('order_status_history').insert({
-          'order_id': cleanId,
-          'status': 'preparing',
-          'notes': countAsRejection
-              ? 'Delivery request declined by rider${reason != null ? ' ($reason)' : ''}. Returned to packing pool.'
-              : '${reason ?? 'Rider unassigned by store'}. Returned to packing pool.',
-        });
       } catch (e) {
         debugPrint('[SupabaseService] Error declining order assignment in DB: $e');
       }
@@ -3090,16 +3055,42 @@ class SupabaseService {
     }
     if (_isInitialized && _isUuid(riderId)) {
       try {
-        await client.from('delivery_partners').update({
-          'status': 'online',
-          'active_order_id': null,
-          'updated_at': DateTime.now().toIso8601String(),
-        }).eq('id', riderId);
+        await client.rpc('set_rider_status', params: {
+          'p_rider_id': riderId,
+          'p_status': 'online',
+          'p_clear_active_order': true,
+        });
       } catch (e) {
         debugPrint('[SupabaseService] Error releasing rider in DB: $e');
       }
     }
     if (note != null) debugPrint('[SupabaseService] Rider $riderId released: $note');
+  }
+
+  /// Before sign-in: whether [phone] belongs to a registered partner, and
+  /// their first name for the greeting. Nothing else is revealed.
+  Future<({bool registered, String? firstName})> riderLookup(String phone) async {
+    final res = await client.rpc('rider_lookup', params: {'p_phone': phone});
+    final m = Map<String, dynamic>.from(res as Map);
+    return (registered: m['registered'] == true, firstName: m['first_name'] as String?);
+  }
+
+  /// After phone OTP sign-in: links this login to the partner record with the
+  /// same verified number and returns it.
+  Future<DeliveryPartnerModel> linkRiderAccount() async {
+    try {
+      final res = await client.rpc('link_rider_account');
+      final rider = DeliveryPartnerModel.fromJson(Map<String, dynamic>.from(res as Map));
+      final idx = _localRiders.indexWhere((r) => r.id == rider.id);
+      if (idx == -1) {
+        _localRiders.add(rider);
+      } else {
+        _localRiders[idx] = rider;
+      }
+      return rider;
+    } on PostgrestException catch (e) {
+      throw _orderError(e) ?? InventoryException('ERROR', e.message);
+    }
   }
 
   /// Finds a registered delivery partner by mobile number (formatting-insensitive,
@@ -3157,14 +3148,10 @@ class SupabaseService {
 
     if (_isInitialized && _isUuid(cleanId)) {
       try {
-        await client.from('orders').update({
-          'delivery_stage': 'issue_reported',
-          'updated_at': DateTime.now().toIso8601String(),
-        }).eq('id', cleanId);
-        await client.from('order_status_history').insert({
-          'order_id': cleanId,
-          'status': 'partner_assigned',
-          'notes': message,
+        await client.rpc('set_delivery_stage', params: {
+          'p_order_id': cleanId,
+          'p_stage': 'issue_reported',
+          'p_note': message,
         });
       } catch (e) {
         debugPrint('[SupabaseService] Error reporting delivery issue in DB: $e');

@@ -548,7 +548,18 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _checkoutOpen = true);
   }
 
+  /// Orders belong to a signed-in customer, so they can track and cancel them
+  /// (the database refuses orders without a login). Browsing and the cart
+  /// stay open to guests. Offline demo mode has no accounts.
+  bool get _signInRequiredToOrder =>
+      SupabaseService().isInitialized && SupabaseService().currentUser == null;
+
   Future<void> _executeOrderPlacement(String paymentMethod) async {
+    if (_signInRequiredToOrder) {
+      _showCartSnackBar('Please sign in to place your order. Your cart is saved.');
+      _openLogin();
+      return;
+    }
     final effectiveAddress = _selectedAddress ?? _defaultAddress;
     final user = SupabaseService().currentUser;
     final userId = user?.id ?? '00000000-0000-0000-0000-000000000000';
@@ -2135,6 +2146,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
+    final needsSignIn = _signInRequiredToOrder;
     return ElevatedButton(
       onPressed: _isPlacingOrder ? null : () => _executeOrderPlacement(_paymentMethod),
       style: ElevatedButton.styleFrom(
@@ -2144,7 +2156,9 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       child: _isPlacingOrder
           ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-          : Text('Place Order · ₹${_grandTotal.toStringAsFixed(0)}'),
+          : Text(needsSignIn
+              ? 'Sign in to place order · ₹${_grandTotal.toStringAsFixed(0)}'
+              : 'Place Order · ₹${_grandTotal.toStringAsFixed(0)}'),
     );
   }
 

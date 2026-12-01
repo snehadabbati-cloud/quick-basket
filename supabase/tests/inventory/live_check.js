@@ -27,7 +27,7 @@ async function call(method, p, body, token) {
   const r = await fetch(URL + p, { method, headers: { ...headers(token), Prefer: 'return=representation' }, body: body ? JSON.stringify(body) : undefined });
   const text = await r.text();
   let json; try { json = JSON.parse(text); } catch { json = text; }
-  if (!r.ok) { const e = new Error(json.message || text); e.details = json.details; throw e; }
+  if (!r.ok) { const e = new Error(json.message || json.error_description || json.msg || text); e.details = json.details; throw e; }
   return json;
 }
 // Each "device" is its own function with its own fetch calls and no shared state.
@@ -37,7 +37,7 @@ const device = (name) => ({
 });
 
 (async () => {
-  const email = process.env.STAFF_EMAIL, password = process.env.STAFF_PASSWORD;
+  const email = (process.env.STAFF_EMAIL || '').trim(), password = (process.env.STAFF_PASSWORD || '').trim();
   if (!email || !password) throw new Error('Set STAFF_EMAIL and STAFF_PASSWORD (the staff account created with grant_staff_role).');
   const login = await call('POST', '/auth/v1/token?grant_type=password', { email, password });
   const staff = login.access_token;
@@ -55,10 +55,11 @@ const device = (name) => ({
   // Leave exactly UNITS available.
   await call('POST', '/rest/v1/rpc/adjust_stock', { p_type: 'correction', p_quantity: before.reserved_quantity + UNITS, p_variant_id: before.id, p_note: 'LIVE INVENTORY TEST setup' }, staff);
 
+  // Orders need a signed-in user (Phase 0); the staff login places the test orders.
   const order = () => call('POST', '/rest/v1/rpc/place_order', {
     p_order: { payment_method: 'cod', item_total: Number(before.selling_price), delivery_instructions: 'LIVE INVENTORY TEST - safe to ignore' },
     p_items: [{ variant_id: before.id, quantity: 1 }],
-  }).then(o => ({ ok: true, id: o.id }), e => ({ ok: false, err: e.message }));
+  }, staff).then(o => ({ ok: true, id: o.id }), e => ({ ok: false, err: e.message }));
   const results = await Promise.all(Array.from({ length: BUYERS }, order));
   const won = results.filter(r => r.ok), refused = results.filter(r => !r.ok && r.err === 'INSUFFICIENT_STOCK');
   console.log(`[2] ${BUYERS} simultaneous buyers for ${UNITS} units: ${won.length} succeeded, ${refused.length} refused (INSUFFICIENT_STOCK) — ${won.length === UNITS && refused.length === BUYERS - UNITS ? 'PASS' : 'FAIL'}`);
@@ -78,4 +79,4 @@ const device = (name) => ({
   }
   const end = await A.read();
   console.log(`End:     shelf ${end.stock_quantity}, reserved ${end.reserved_quantity} (original shelf ${original}) — ${end.stock_quantity === original ? 'restored' : 'NOT restored'}`);
-})().catch(e => { console.error('Live check failed:', e.message); process.exit(1); });
+})().catch(e => { console.error('Live check failed:', e.message); process.exitCode = 1; });

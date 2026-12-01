@@ -393,6 +393,20 @@ void main() {
     expect(InventoryException.isInventoryCode('duplicate key'), isFalse);
   });
 
+  test('Order-security refusals from the database become clear messages', () {
+    expect(InventoryException.isInventoryCode('CANCEL_WINDOW_CLOSED'), isTrue);
+    expect(InventoryException.fromDatabase('CANCEL_WINDOW_CLOSED', null).message, contains('60-second window'));
+    expect(InventoryException.fromDatabase('NOT_YOUR_ORDER', null).message, 'This order belongs to a different account.');
+    expect(InventoryException.fromDatabase('SIGN_IN_REQUIRED', null).message, 'Please sign in to continue.');
+    expect(InventoryException.fromDatabase('NOT_ASSIGNED_TO_YOU', null).message, 'This order is not assigned to you.');
+    expect(InventoryException.fromDatabase('NOT_A_RIDER', 'This number is not registered as a Quick Basket delivery partner.').message,
+        contains('not registered'));
+    expect(InventoryException.fromDatabase('RIDER_ALREADY_LINKED', null).message, contains('another login'));
+    // Rider-facing errors print the readable message, not a code.
+    expect(const InventoryException('NOT_ASSIGNED_TO_YOU', 'This order is not assigned to you.').toString(),
+        'This order is not assigned to you.');
+  });
+
   test('Units convert to base units the same way as the catalog migration', () {
     expect(StockUnits.parse('2 kg'), (2000, 'g'));
     expect(StockUnits.parse('1 Litre'), (1000, 'ml'));

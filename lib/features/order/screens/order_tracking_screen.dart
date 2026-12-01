@@ -220,6 +220,13 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
             behavior: SnackBarBehavior.floating,
           ),
         );
+      } else if (!success && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(SupabaseService().lastOrderStatusError ?? 'Could not cancel this order. Please contact support.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       }
     }
   }

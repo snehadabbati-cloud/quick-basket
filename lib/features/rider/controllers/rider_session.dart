@@ -114,9 +114,11 @@ class RiderSession extends ChangeNotifier {
   SupabaseService get _svc => SupabaseService();
 
   /// Built-in test riders (fictional numbers, fixed OTP, no SMS) are allowed in
-  /// debug builds, or in any build run with --dart-define=ENABLE_TEST_RIDERS=true
-  /// (useful when the debug web server is too heavy for the machine).
-  static const bool _testRidersFlag = bool.fromEnvironment('ENABLE_TEST_RIDERS', defaultValue: true);
+  /// debug builds, or in a build run with --dart-define=ENABLE_TEST_RIDERS=true.
+  /// They are OFF in release builds by default. When Supabase is connected,
+  /// riders always sign in with real phone OTP (test numbers are configured
+  /// under Supabase Auth > Phone > Test OTPs), so the database knows who they are.
+  static const bool _testRidersFlag = bool.fromEnvironment('ENABLE_TEST_RIDERS', defaultValue: false);
   static bool get testRidersEnabled => kDebugMode || _testRidersFlag;
 
   static bool isTestRider(DeliveryPartnerModel r) =>
@@ -137,16 +139,36 @@ class RiderSession extends ChangeNotifier {
     if (digits.length != 10) {
       throw const RiderException('Enter a valid 10-digit mobile number.');
     }
-    final rider = await _svc.findDeliveryPartnerByPhone(digits);
+    final e164 = '+91$digits';
+    DeliveryPartnerModel? rider;
+    if (_svc.isInitialized) {
+      // Online: ask the database only whether the number is registered (the
+      // riders table itself is private until the rider has signed in).
+      try {
+        final found = await _svc.riderLookup(digits);
+        if (found.registered) {
+          rider = DeliveryPartnerModel(
+            id: '',
+            name: found.firstName ?? 'Partner',
+            phone: e164,
+            vehicleNumber: '',
+          );
+        }
+      } catch (_) {
+        throw const RiderException('Couldn\'t reach the server. Check your connection and try again.');
+      }
+    } else {
+      rider = await _svc.findDeliveryPartnerByPhone(digits);
+    }
     if (rider == null) {
       throw const RiderException('This number isn\'t registered as a Quick Basket delivery partner. Ask your store manager to add you.');
     }
-    final e164 = '+91$digits';
     if (isTestRider(rider) && !testRidersEnabled) {
       // Fixture numbers are fictional; never send them a real SMS.
       throw const RiderException('This is a built-in test rider, available only in debug builds or with ENABLE_TEST_RIDERS=true.');
     }
-    final useTestCode = testRidersEnabled && isTestRider(rider);
+    // The fixed test OTP only works offline; online, Supabase verifies the code.
+    final useTestCode = testRidersEnabled && isTestRider(rider) && !_svc.isInitialized;
     if (!useTestCode) {
       try {
         await _svc.sendOtp(phoneNumber: e164);
@@ -165,6 +187,7 @@ class RiderSession extends ChangeNotifier {
     final token = code.trim();
     if (token.length != 6) throw const RiderException('Enter the 6-digit OTP.');
 
+    var rider = pending.rider;
     if (pending.usesTestCode) {
       if (token != DeliveryConfig.debugTestRiderOtp) throw const RiderException('Incorrect OTP. Please try again.');
     } else if (_svc.isInitialized) {
@@ -177,13 +200,22 @@ class RiderSession extends ChangeNotifier {
       } catch (_) {
         throw const RiderException('Invalid or expired OTP. Please try again.');
       }
+      // The database links this verified login to the partner record.
+      try {
+        rider = await _svc.linkRiderAccount();
+      } catch (e) {
+        try {
+          await _svc.signOut();
+        } catch (_) {}
+        throw RiderException(e.toString());
+      }
     }
     // (Supabase not configured → offline dev mode, same as the customer app.)
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(sessionKey, pending.rider.id);
+    await prefs.setString(sessionKey, rider.id);
     _pendingLogin = null;
-    _rider = pending.rider;
+    _rider = rider;
     await refresh(force: true);
     return _rider!;
   }
@@ -194,6 +226,24 @@ class RiderSession extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final savedId = prefs.getString(sessionKey);
     if (savedId == null) return false;
+    if (_svc.isInitialized) {
+      // Online: a rider session is only valid with a live Supabase login that
+      // is linked to this partner record.
+      if (_svc.currentUser == null) {
+        await prefs.remove(sessionKey);
+        return false;
+      }
+      try {
+        final linked = await _svc.linkRiderAccount();
+        if (linked.id != savedId) await prefs.setString(sessionKey, linked.id);
+        _rider = linked;
+        await refresh(force: true);
+        return true;
+      } catch (_) {
+        await prefs.remove(sessionKey);
+        return false;
+      }
+    }
     final riders = await _svc.getDeliveryPartners();
     final match = riders.where((r) => r.id == savedId).toList();
     if (match.isEmpty) {
