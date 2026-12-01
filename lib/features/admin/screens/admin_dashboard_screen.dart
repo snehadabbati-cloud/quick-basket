@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
+import '../../../models/inventory_models.dart';
 import '../../../models/product_model.dart';
 import '../../../services/mock_data_service.dart';
 import '../../../services/supabase_service.dart';
@@ -134,7 +135,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final refundStatus = isCancel ? (order.isCod ? 'none' : 'initiated') : null;
     final paymentStatus = isCancel ? (order.isCod ? 'pending' : 'refunded') : null;
 
-    await SupabaseService().updateOrderStatus(
+    final accepted = await SupabaseService().updateOrderStatus(
       order.id,
       to,
       cancellationReason: cancelReason,
@@ -142,10 +143,14 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       refundStatus: refundStatus,
       paymentStatus: paymentStatus,
     );
-    if (to == OrderStatus.cancelled) {
-      await SupabaseService().restoreOrderStock(order);
-    }
+    // Stock is reserved / released / deducted by the database with the status.
     if (!mounted) return;
+    if (!accepted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(SupabaseService().lastOrderStatusError ?? 'Could not update ${order.orderNumber}'),
+      ));
+      return;
+    }
     setState(() {
       _lastAction = AdminOrderAction(
         orderId: order.id,
@@ -189,8 +194,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   Future<void> _undoLastAction() async {
     final action = _lastAction;
     if (action == null) return;
-    await SupabaseService().updateOrderStatus(action.orderId, action.from);
+    final accepted = await SupabaseService().updateOrderStatus(action.orderId, action.from);
     if (!mounted) return;
+    if (!accepted) {
+      setState(() => _lastAction = null);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Can\'t undo — ${SupabaseService().lastOrderStatusError ?? 'the order could not be restored'}'),
+      ));
+      return;
+    }
     setState(() => _lastAction = null);
     _fetchOrders(silent: true);
     ScaffoldMessenger.of(context).showSnackBar(
@@ -202,13 +214,35 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     AdminOrderDetailsDialog.show(context, order: order, onOrderUpdated: () => _fetchOrders(silent: true));
   }
 
+  /// Quick restock from the overview: records 20 packs received (for a shared
+  /// pool, 20 of this pack size in weight/volume) through adjust_stock.
   Future<void> _restock(ProductModel product, ProductVariant variant) async {
-    await SupabaseService().updateProductStock(product.id, variant.id, variant.stockQuantity + 20);
+    String message;
+    try {
+      if (product.isSharedStock) {
+        await SupabaseService().adjustStock(
+          type: 'received',
+          quantity: 20 * variant.packSize,
+          productId: product.id,
+          note: 'Quick restock from overview',
+        );
+        message = 'Restocked ${product.name} (+${StockUnits.base(20 * variant.packSize, product.stockBaseUnit ?? variant.baseUnit)})';
+      } else {
+        await SupabaseService().adjustStock(
+          type: 'received',
+          quantity: 20,
+          variantId: variant.id,
+          note: 'Quick restock from overview',
+        );
+        message = 'Restocked ${product.name} ${variant.unit} (+20 packs)';
+      }
+      await SupabaseService().getProducts();
+    } catch (e) {
+      message = e.toString().replaceAll('Exception: ', '');
+    }
     if (!mounted) return;
     setState(() {});
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Restocked ${product.name} (+20 units)')),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   // ---------------------------------------------------------------------------
@@ -217,7 +251,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   int get _lowStock => MockDataService.products
       .expand((p) => p.variants)
-      .where((v) => v.stockQuantity < 15)
+      .where((v) => v.stockQuantity <= v.reorderLevel)
       .length;
 
   void _select(AdminSection s) {

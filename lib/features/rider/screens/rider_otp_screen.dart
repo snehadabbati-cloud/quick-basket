@@ -57,7 +57,7 @@ class _RiderOtpScreenState extends State<RiderOtpScreen> {
     try {
       await RiderSession().verifyOtp(_ctrl.text);
       if (!mounted) return;
-      Navigator.of(context).pushAndRemoveUntil(riderRoute(const RiderShell()), (r) => false);
+      Navigator.of(context).pushAndRemoveUntil(riderHomeRoute(), (r) => false);
     } on RiderException catch (e) {
       if (!mounted) return;
       setState(() {

@@ -233,6 +233,59 @@ void main() {
   });
 
   // ---------------------------------------------------------------------------
+  group('Navigation back to the rider dashboard', () {
+    Future<void> seedDelivered(String id) async {
+      final rider = await newRider();
+      svc.seedOrder(order(id, riderId: rider.id, status: OrderStatus.delivered, stage: 'delivered', deliveredAt: DateTime.now()));
+      await session.debugSignIn(rider);
+    }
+
+    testWidgets('"Back to home" after a delivery returns to the rider dashboard, not the customer app', (tester) async {
+      _phone(tester);
+      await seedDelivered('nav-done-1');
+      final navKey = GlobalKey<NavigatorState>();
+      // The rider app is opened from the customer storefront, which stays underneath.
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: navKey,
+        theme: AppTheme.light(googleFonts: false),
+        home: const Scaffold(body: Text('CUSTOMER STOREFRONT')),
+      ));
+      navKey.currentState!.push(riderHomeRoute());
+      await _settle(tester);
+      expect(find.byType(RiderShell), findsOneWidget);
+
+      navKey.currentState!.push(riderRoute(const DeliverySuccessScreen(orderId: 'nav-done-1')));
+      await _settle(tester);
+      await tester.tap(find.text('Back to home'));
+      await _settle(tester);
+
+      expect(find.byType(RiderShell), findsOneWidget);
+      expect(find.byType(DeliverySuccessScreen), findsNothing);
+      expect(find.text('CUSTOMER STOREFRONT'), findsNothing, reason: 'must not fall through to the customer app');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('"Back to home" opens the rider dashboard even when it is not in the stack', (tester) async {
+      _phone(tester);
+      await seedDelivered('nav-done-2');
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: navKey,
+        theme: AppTheme.light(googleFonts: false),
+        home: const Scaffold(body: Text('CUSTOMER STOREFRONT')),
+      ));
+      navKey.currentState!.push(riderRoute(const DeliverySuccessScreen(orderId: 'nav-done-2')));
+      await _settle(tester);
+      await tester.tap(find.text('Back to home'));
+      await _settle(tester);
+
+      expect(find.byType(RiderShell), findsOneWidget);
+      expect(find.text('CUSTOMER STOREFRONT'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   group('Delivery actions & live sync', () {
     testWidgets('admin assignment pops up the request on the open rider app', (tester) async {
       _phone(tester);

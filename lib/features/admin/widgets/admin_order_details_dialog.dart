@@ -95,6 +95,7 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
     final isCod = _order.isCod;
     final refundStatus = isCod ? 'none' : 'initiated';
     final paymentStatus = isCod ? 'pending' : 'refunded';
+    // The database releases (or, after pickup, holds for return) the stock.
     await SupabaseService().updateOrderStatus(
       _order.id,
       OrderStatus.cancelled,
@@ -103,7 +104,6 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
       refundStatus: refundStatus,
       paymentStatus: paymentStatus,
     );
-    await SupabaseService().restoreOrderStock(_order);
     final fresh = SupabaseService().getOrderById(_order.id) ??
         SupabaseService().getOrderById(_order.orderNumber) ??
         _order.copyWith(

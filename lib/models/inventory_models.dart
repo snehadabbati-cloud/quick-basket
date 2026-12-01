@@ -1,0 +1,189 @@
+import 'dart:convert';
+
+/// One row of stock history (public.inventory_movements), written only by the
+/// database inventory functions.
+class InventoryMovement {
+  final String id;
+  final String? variantId;
+  final String? productId;
+
+  /// opening_balance, reserved, re_reserved, released, fulfilled,
+  /// awaiting_return, received, returned, damaged, correction
+  final String type;
+
+  /// Amount moved, in [unit] ('pack', or 'g' / 'ml' / 'pc' for shared pools).
+  final int quantity;
+  final String unit;
+  final int? baseQuantity;
+  final String? baseUnit;
+  final int? shelfBefore;
+  final int? shelfAfter;
+  final int? reservedBefore;
+  final int? reservedAfter;
+  final String? orderId;
+  final String? orderNumber;
+  final String? note;
+  final String actor;
+  final DateTime createdAt;
+
+  const InventoryMovement({
+    required this.id,
+    required this.type,
+    required this.quantity,
+    required this.unit,
+    required this.actor,
+    required this.createdAt,
+    this.variantId,
+    this.productId,
+    this.baseQuantity,
+    this.baseUnit,
+    this.shelfBefore,
+    this.shelfAfter,
+    this.reservedBefore,
+    this.reservedAfter,
+    this.orderId,
+    this.orderNumber,
+    this.note,
+  });
+
+  factory InventoryMovement.fromJson(Map<String, dynamic> json) {
+    final order = json['orders'];
+    return InventoryMovement(
+      id: json['id'] as String,
+      variantId: json['variant_id'] as String?,
+      productId: json['product_id'] as String?,
+      type: (json['movement_type'] ?? json['reason'] ?? 'adjustment') as String,
+      quantity: (json['quantity'] as num?)?.toInt() ?? (json['quantity_changed'] as num?)?.toInt().abs() ?? 0,
+      unit: json['unit'] as String? ?? 'pack',
+      baseQuantity: (json['base_quantity'] as num?)?.toInt(),
+      baseUnit: json['base_unit'] as String?,
+      shelfBefore: (json['previous_quantity'] as num?)?.toInt(),
+      shelfAfter: (json['new_quantity'] as num?)?.toInt(),
+      reservedBefore: (json['reserved_before'] as num?)?.toInt(),
+      reservedAfter: (json['reserved_after'] as num?)?.toInt(),
+      orderId: json['order_id'] as String?,
+      orderNumber: order is Map ? order['order_number'] as String? : null,
+      note: json['note'] as String?,
+      actor: json['actor_label'] as String? ?? 'System',
+      createdAt: DateTime.tryParse(json['created_at'] as String? ?? '')?.toLocal() ?? DateTime.now(),
+    );
+  }
+
+  /// Change to physical shelf stock (negative = removed).
+  int get shelfChange => (shelfAfter ?? 0) - (shelfBefore ?? 0);
+
+  /// Change to what customers can buy (negative = fewer available).
+  int get availableChange {
+    final res = (reservedAfter ?? 0) - (reservedBefore ?? 0);
+    return shelfChange - res;
+  }
+}
+
+/// A stock rule enforced by the database refused the request.
+class InventoryException implements Exception {
+  /// INSUFFICIENT_STOCK, PRICE_CHANGED, BELOW_RESERVED, NOT_AUTHORISED,
+  /// NOT_RETURNABLE, NO_CHANGE, UNKNOWN_PRODUCT, ...
+  final String code;
+  final String message;
+
+  /// For INSUFFICIENT_STOCK: one entry per short line
+  /// ({name, unit, requested, available}).
+  final List<Map<String, dynamic>> shortItems;
+
+  const InventoryException(this.code, this.message, {this.shortItems = const []});
+
+  /// Build from a PostgREST error raised by the inventory functions.
+  factory InventoryException.fromDatabase(String code, String? details, {String? hint}) {
+    dynamic parsed;
+    try {
+      parsed = details == null ? null : jsonDecode(details);
+    } catch (_) {}
+    switch (code) {
+      case 'INSUFFICIENT_STOCK':
+        final items = parsed is List ? parsed.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList() : <Map<String, dynamic>>[];
+        final msg = items.isEmpty
+            ? (hint ?? 'Not enough stock for this order.')
+            : items.map((i) {
+                final avail = (i['available'] as num?)?.toInt();
+                final name = '${i['name'] ?? 'An item'}${i['unit'] != null ? ' (${i['unit']})' : ''}';
+                if (avail == null) return '$name is no longer available';
+                return avail <= 0 ? '$name is out of stock' : 'Only $avail left of $name';
+              }).join('. ');
+        return InventoryException(code, msg, shortItems: items);
+      case 'PRICE_CHANGED':
+        return const InventoryException('PRICE_CHANGED', 'Prices changed since you added these items. Please review your cart.');
+      case 'BELOW_RESERVED':
+        final reserved = parsed is Map ? parsed['reserved'] : null;
+        final unit = parsed is Map ? parsed['unit'] : null;
+        return InventoryException(code,
+            'Can\'t go below ${reserved ?? 'the reserved amount'}${unit != null && unit != 'pack' ? ' $unit' : ''} — reserved for placed orders.');
+      case 'NOT_AUTHORISED':
+        return const InventoryException('NOT_AUTHORISED', 'Only inventory staff can change stock. Please sign in with a staff account.');
+      case 'NOT_RETURNABLE':
+        return InventoryException(code, details ?? 'These items cannot be returned.');
+      case 'NO_CHANGE':
+        return const InventoryException('NO_CHANGE', 'That would not change the stock.');
+      case 'STOCK_WRITE_FORBIDDEN':
+        return const InventoryException('STOCK_WRITE_FORBIDDEN', 'Stock can only be changed through stock adjustments.');
+      default:
+        return InventoryException(code, details ?? code);
+    }
+  }
+
+  static const _codes = {
+    'INSUFFICIENT_STOCK', 'PRICE_CHANGED', 'BELOW_RESERVED', 'NOT_AUTHORISED', 'NOT_RETURNABLE',
+    'NO_CHANGE', 'UNKNOWN_PRODUCT', 'INVALID_QUANTITY', 'INVALID_ADJUSTMENT', 'EMPTY_ORDER',
+    'STOCK_WRITE_FORBIDDEN', 'VARIANT_REQUIRED', 'UNKNOWN_ORDER_ITEM', 'NO_ACTIVE_STORE',
+  };
+
+  static bool isInventoryCode(String message) => _codes.contains(message.trim());
+
+  @override
+  String toString() => message;
+}
+
+/// Converts pack counts and base units into labels like "40 packs", "80 kg".
+class StockUnits {
+  StockUnits._();
+
+  static String _trim(double n) {
+    if (n == n.roundToDouble()) return n.toStringAsFixed(0);
+    final s = n.toStringAsFixed(2);
+    return s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+  }
+
+  /// 2000 g -> "2 kg", 750 ml -> "750 ml", 18 pc -> "18 pcs".
+  static String base(int amount, String unit) {
+    switch (unit) {
+      case 'g':
+        return amount.abs() >= 1000 ? '${_trim(amount / 1000)} kg' : '$amount g';
+      case 'ml':
+        return amount.abs() >= 1000 ? '${_trim(amount / 1000)} L' : '$amount ml';
+      default:
+        return '$amount ${amount.abs() == 1 ? 'pc' : 'pcs'}';
+    }
+  }
+
+  static String packs(int n) => '$n ${n == 1 ? 'pack' : 'packs'}';
+
+  /// Parses a variant label into (pack size, base unit) the same way the
+  /// catalog migration does: "2 kg" -> (2000, g), "Pack of 6 Cans" -> (6, pc).
+  static (int, String) parse(String unitLabel) {
+    final s = unitLabel.toLowerCase();
+    RegExpMatch? m;
+    if ((m = RegExp(r'pack of (\d+)\s*x\s*(\d+(?:\.\d+)?)\s*g').firstMatch(s)) != null) {
+      return ((int.parse(m!.group(1)!) * double.parse(m.group(2)!)).round(), 'g');
+    }
+    if ((m = RegExp(r'pack of \d+\s*\((\d+(?:\.\d+)?)\s*g\)').firstMatch(s)) != null) {
+      return (double.parse(m!.group(1)!).round(), 'g');
+    }
+    if ((m = RegExp(r'pack of (\d+)').firstMatch(s)) != null) return (int.parse(m!.group(1)!), 'pc');
+    if ((m = RegExp(r'(\d+(?:\.\d+)?)\s*kg').firstMatch(s)) != null) return ((double.parse(m!.group(1)!) * 1000).round(), 'g');
+    if ((m = RegExp(r'(\d+(?:\.\d+)?)\s*(?:litre|liter|l\b)').firstMatch(s)) != null) {
+      return ((double.parse(m!.group(1)!) * 1000).round(), 'ml');
+    }
+    if ((m = RegExp(r'(\d+(?:\.\d+)?)\s*ml').firstMatch(s)) != null) return (double.parse(m!.group(1)!).round(), 'ml');
+    if ((m = RegExp(r'(\d+(?:\.\d+)?)\s*g').firstMatch(s)) != null) return (double.parse(m!.group(1)!).round(), 'g');
+    return (1, 'pc');
+  }
+}

@@ -127,7 +127,7 @@ class _AdminProductsPageState extends State<AdminProductsPage> {
       _unitCtrl.text = v.unit;
       _mrpCtrl.text = v.mrp.toStringAsFixed(0);
       _priceCtrl.text = v.sellingPrice.toStringAsFixed(0);
-      _stockCtrl.text = '${v.stockQuantity}';
+      _stockCtrl.text = '${v.shelfQuantity}';
       _skuCtrl.text = v.sku ?? '';
       _imageCtrl.text = p.imageUrl;
       _descCtrl.text = p.description;
@@ -170,17 +170,28 @@ class _AdminProductsPageState extends State<AdminProductsPage> {
     final editing = _editing;
     String productId;
     if (editing == null) {
-      final created = await SupabaseService().createProduct(
-        name: name,
-        brand: _brandCtrl.text.trim().isEmpty ? 'Quick Basket' : _brandCtrl.text.trim(),
-        categoryId: _formCategory!,
-        description: _descCtrl.text.trim(),
-        imageUrl: _imageCtrl.text.trim(),
-        mrp: mrp!,
-        sellingPrice: price!,
-        unit: _unitCtrl.text.trim().isEmpty ? '1 unit' : _unitCtrl.text.trim(),
-        stockQuantity: stock!,
-      );
+      ProductModel? created;
+      try {
+        created = await SupabaseService().createProduct(
+          name: name,
+          brand: _brandCtrl.text.trim().isEmpty ? 'Quick Basket' : _brandCtrl.text.trim(),
+          categoryId: _formCategory!,
+          description: _descCtrl.text.trim(),
+          imageUrl: _imageCtrl.text.trim(),
+          mrp: mrp!,
+          sellingPrice: price!,
+          unit: _unitCtrl.text.trim().isEmpty ? '1 unit' : _unitCtrl.text.trim(),
+          stockQuantity: stock!,
+          sku: _skuCtrl.text.trim().isEmpty ? null : _skuCtrl.text.trim(),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _saving = false;
+          _formError = 'Could not save the product: ${e.toString().replaceAll('Exception: ', '')}';
+        });
+        return;
+      }
       productId = created?.id ?? '';
       final idx = MockDataService.products.indexWhere((p) => p.id == productId);
       if (idx >= 0) {
@@ -217,9 +228,30 @@ class _AdminProductsPageState extends State<AdminProductsPage> {
           imageUrl: _imageCtrl.text.trim().isEmpty ? p.imageUrl : _imageCtrl.text.trim(),
           variants: variants,
         );
-        if (variants.isNotEmpty) {
-          await SupabaseService().updateProductStock(p.id, variants.first.id, stock!);
-        }
+      }
+      // Persist to Supabase; a changed stock figure is recorded as a count
+      // correction in stock history.
+      try {
+        await SupabaseService().updateProductDetails(
+          product: editing,
+          name: name,
+          brand: _brandCtrl.text.trim(),
+          categoryId: _formCategory!,
+          description: _descCtrl.text.trim(),
+          imageUrl: _imageCtrl.text.trim(),
+          unit: _unitCtrl.text.trim(),
+          mrp: mrp!,
+          sellingPrice: price!,
+          sku: _skuCtrl.text.trim().isEmpty ? null : _skuCtrl.text.trim(),
+          shelfStock: stock,
+        );
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _saving = false;
+          _formError = 'Could not save changes: ${e.toString().replaceAll('Exception: ', '')}';
+        });
+        return;
       }
     }
     if (productId.isNotEmpty) SupabaseService().setProductVisibility(productId, _formActive);
@@ -585,7 +617,7 @@ class _AdminProductsPageState extends State<AdminProductsPage> {
           const SizedBox(height: 12),
           pair(_field('MRP (₹)', _mrpCtrl, number: true), _field('Selling Price (₹)', _priceCtrl, number: true)),
           const SizedBox(height: 12),
-          pair(_field(isEdit ? 'Stock' : 'Initial Stock', _stockCtrl, number: true), _field('SKU', _skuCtrl, hint: 'Optional')),
+          pair(_field(isEdit ? 'Stock on shelf (packs)' : 'Opening stock (packs)', _stockCtrl, number: true), _field('SKU', _skuCtrl, hint: 'Optional')),
           const SizedBox(height: 12),
           _field('Description', _descCtrl, hint: 'Short product description'),
           const SizedBox(height: 12),
