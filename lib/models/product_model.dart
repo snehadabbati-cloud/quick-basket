@@ -169,6 +169,9 @@ class ProductModel {
 
   bool get isSharedStock => inventoryMode == 'shared';
 
+  /// "4.6 (12)", or "New" before the first review.
+  String get ratingLabel => reviewCount > 0 ? '${rating.toStringAsFixed(1)} ($reviewCount)' : 'New';
+
   /// Shared pool available to sell, in [stockBaseUnit].
   int get sharedAvailable => (sharedStock - sharedReserved).clamp(0, 1 << 31);
 
@@ -229,7 +232,8 @@ class ProductModel {
       variants: variants,
       isFeatured: json['is_featured'] as bool? ?? false,
       isBestSeller: json['is_best_seller'] as bool? ?? false,
-      rating: (json['rating'] as num?)?.toDouble() ?? 4.5,
+      // Real ratings from reviews; no reviews yet = no rating ("New").
+      rating: (json['rating'] as num?)?.toDouble() ?? (json.containsKey('review_count') ? 0.0 : 4.5),
       reviewCount: (json['review_count'] as num?)?.toInt() ?? 0,
       inventoryMode: mode,
       stockBaseUnit: json['stock_base_unit'] as String?,

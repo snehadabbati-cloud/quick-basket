@@ -3,7 +3,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../shared_widgets/qb_ui.dart';
 
 /// Admin pages reachable from the sidebar.
-enum AdminSection { dashboard, orders, reports, products, categories, inventory, customers, deliveryPartners, settings }
+enum AdminSection { dashboard, orders, reports, products, categories, inventory, customers, deliveryPartners, reviews, settings }
 
 extension AdminSectionInfo on AdminSection {
   String get label {
@@ -24,6 +24,8 @@ extension AdminSectionInfo on AdminSection {
         return 'Customers';
       case AdminSection.deliveryPartners:
         return 'Delivery Partners';
+      case AdminSection.reviews:
+        return 'Reviews';
       case AdminSection.settings:
         return 'Settings';
     }
@@ -47,6 +49,8 @@ extension AdminSectionInfo on AdminSection {
         return Icons.people_outline_rounded;
       case AdminSection.deliveryPartners:
         return Icons.delivery_dining_rounded;
+      case AdminSection.reviews:
+        return Icons.reviews_outlined;
       case AdminSection.settings:
         return Icons.settings_outlined;
     }
@@ -86,7 +90,7 @@ class AdminSidebar extends StatelessWidget {
   static const _groups = [
     ('OVERVIEW', [AdminSection.dashboard, AdminSection.orders, AdminSection.reports]),
     ('CATALOG', [AdminSection.products, AdminSection.categories, AdminSection.inventory]),
-    ('PEOPLE', [AdminSection.customers, AdminSection.deliveryPartners]),
+    ('PEOPLE', [AdminSection.customers, AdminSection.deliveryPartners, AdminSection.reviews]),
     ('SYSTEM', [AdminSection.settings]),
   ];
 

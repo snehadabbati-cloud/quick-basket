@@ -418,7 +418,7 @@ class _AdminDeliveryPartnersPageState extends State<AdminDeliveryPartnersPage> {
                           const Icon(Icons.star_rounded, size: 13, color: Color(0xFFFFA000)),
                           const SizedBox(width: 2),
                           Text(
-                            rider.rating.toStringAsFixed(1),
+                            rider.ratingLabel,
                             style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFFB78103)),
                           ),
                         ],

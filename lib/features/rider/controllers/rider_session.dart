@@ -45,17 +45,23 @@ class EarningsSummary {
 
 class RiderPerformance {
   final double rating;
+
+  /// False until customers have rated the rider at least once.
+  final bool hasRating;
   final int lifetimeDeliveries;
   final double? acceptanceRate;
   final double? onTimeRate;
   final double? completionRate;
   const RiderPerformance({
     required this.rating,
+    this.hasRating = true,
     required this.lifetimeDeliveries,
     this.acceptanceRate,
     this.onTimeRate,
     this.completionRate,
   });
+
+  String get ratingLabel => hasRating ? rating.toStringAsFixed(1) : 'New';
 }
 
 /// One entry in the rider's notification feed (derived from real order events).
@@ -493,6 +499,7 @@ class RiderSession extends ChangeNotifier {
         _terminal(o) && ((o.deliveryStage ?? 'assigned') != 'assigned' || o.status == OrderStatus.delivered)).length;
     return RiderPerformance(
       rating: r?.rating ?? 5.0,
+      hasRating: r?.hasRating ?? true,
       lifetimeDeliveries: r?.totalDeliveries ?? 0,
       acceptanceRate: decided == 0 ? null : accepted / decided,
       onTimeRate: delivered.isEmpty ? null : onTime / delivered.length,

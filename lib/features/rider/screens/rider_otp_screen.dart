@@ -6,7 +6,6 @@ import '../controllers/rider_session.dart';
 import '../widgets/rider_helpers.dart';
 import '../widgets/rider_ui.dart';
 import 'rider_login_screen.dart';
-import 'rider_shell.dart';
 
 /// 1.2 OTP Verification for riders.
 class RiderOtpScreen extends StatefulWidget {

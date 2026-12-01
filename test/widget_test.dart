@@ -20,6 +20,9 @@ import 'package:quick_basket/models/order_model.dart';
 import 'package:quick_basket/models/cart_item_model.dart';
 import 'package:quick_basket/models/inventory_models.dart';
 import 'package:quick_basket/models/product_model.dart';
+import 'package:quick_basket/models/review_models.dart';
+import 'package:quick_basket/features/order/widgets/rate_order_sheet.dart';
+import 'package:quick_basket/features/rider/screens/profile_screens.dart';
 import 'package:quick_basket/models/address_model.dart';
 import 'package:quick_basket/models/delivery_area_model.dart';
 import 'package:quick_basket/models/delivery_partner_model.dart';
@@ -405,6 +408,104 @@ void main() {
     // Rider-facing errors print the readable message, not a code.
     expect(const InventoryException('NOT_ASSIGNED_TO_YOU', 'This order is not assigned to you.').toString(),
         'This order is not assigned to you.');
+  });
+
+  test('Ratings: real counts, "New" before the first review', () {
+    final unrated = ProductModel.fromJson({
+      'id': 'p1', 'name': 'Milk', 'category_id': 'c', 'image_url': '', 'rating': null, 'review_count': 0, 'variants': [],
+    });
+    expect(unrated.ratingLabel, 'New');
+    final rated = ProductModel.fromJson({
+      'id': 'p2', 'name': 'Milk', 'category_id': 'c', 'image_url': '', 'rating': 4.5, 'review_count': 12, 'variants': [],
+    });
+    expect(rated.ratingLabel, '4.5 (12)');
+
+    final newRider = DeliveryPartnerModel.fromJson({'id': 'r1', 'name': 'Kiran', 'phone': '1', 'rating': null, 'rating_count': 0});
+    expect(newRider.hasRating, isFalse);
+    expect(newRider.ratingLabel, 'New');
+    final ratedRider = DeliveryPartnerModel.fromJson({'id': 'r2', 'name': 'Kiran', 'phone': '1', 'rating': 4.7, 'rating_count': 9});
+    expect(ratedRider.ratingLabel, '4.7');
+    // Offline demo riders keep their sample rating.
+    expect(DeliveryPartnerModel(id: 'x', name: 'Demo', phone: '1', vehicleNumber: 'v', rating: 4.9).ratingLabel, '4.9');
+  });
+
+  test('Review state and rider feedback are read from the database response', () {
+    final s = OrderReviewState.fromJson({
+      'order_id': 'o1', 'can_review': true, 'has_rider': true, 'rider_name': 'Kiran',
+      'rider': {'rating': 2, 'tags': ['late'], 'comment': 'x', 'editable': true, 'created_at': '2026-12-01T10:00:00Z',
+                'editable_until': '2026-12-02T10:00:00Z'},
+      'products': [{'variant_id': 'v1', 'rating': 5, 'editable': false}],
+    });
+    expect(s.rider!.rating, 2);
+    expect(s.productReview('v1')!.rating, 5);
+    expect(s.productReview('v2'), isNull);
+    expect(s.canSubmitOrEdit, isTrue);
+
+    final fb = RiderFeedback.fromJson({
+      'rating': 4.5, 'rating_count': 2, 'stars': {'1': 0, '2': 0, '3': 0, '4': 1, '5': 1},
+      'tags': {'on_time': 2}, 'recent': [{'rating': 5, 'tags': ['on_time'], 'date': '2026-12-01'}],
+    });
+    expect(fb.stars[5], 1);
+    expect(fb.tags['on_time'], 2);
+    expect(fb.recent.single.rating, 5);
+    expect(RiderReviewTags.label('careful_handling'), 'Handled with care');
+    expect(InventoryException.fromDatabase('REVIEW_LOCKED', null).message, contains('24 hours'));
+    expect(InventoryException.fromDatabase('REVIEW_WINDOW_CLOSED', null).message, contains('7 days'));
+  });
+
+  testWidgets('Rate order sheet: stars reveal matching feedback tags and ratings are required', (WidgetTester tester) async {
+    useSize(tester, const Size(430, 900));
+    final products = await SupabaseService().getProducts();
+    final milk = products.firstWhere((p) => p.id == 'prod-1');
+    final order = OrderModel(
+      id: 'rate-1',
+      orderNumber: 'QB-RATE1',
+      userId: 'u',
+      items: [CartItemModel(product: milk, variant: milk.defaultVariant, quantity: 1)],
+      itemTotal: 28,
+      grandTotal: 33,
+      paymentMethod: 'cod',
+      status: OrderStatus.delivered,
+      riderName: 'Kiran Das',
+    );
+    const state = OrderReviewState(orderId: 'rate-1', canReview: true, hasRider: true, riderName: 'Kiran Das');
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (ctx) {
+      return ElevatedButton(onPressed: () => RateOrderSheet.show(ctx, order: order, state: state), child: const Text('open'));
+    }))));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Delivery by Kiran Das'), findsOneWidget);
+    expect(find.text('Fresh Cow Milk'), findsOneWidget);
+    expect(find.text('Polite'), findsNothing, reason: 'tags appear after choosing stars');
+
+    await tester.tap(find.text('Submit ratings'));
+    await tester.pump();
+    expect(find.text('Tap the stars to rate the delivery or a product.'), findsOneWidget);
+
+    await tester.tap(find.bySemanticsLabel('5 stars').first);
+    await tester.pump();
+    expect(find.text('Polite'), findsOneWidget);
+    expect(find.text('Rude'), findsNothing);
+
+    await tester.tap(find.bySemanticsLabel('2 stars').first);
+    await tester.pump();
+    expect(find.text('Late'), findsOneWidget);
+    expect(find.text('Polite'), findsNothing);
+    expect(find.textContaining('not to the delivery partner'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('Rider feedback screen shows "No ratings yet" without data', (WidgetTester tester) async {
+    useSize(tester, const Size(390, 844));
+    await tester.pumpWidget(const MaterialApp(home: RiderFeedbackScreen()));
+    await tester.pumpAndSettle();
+    expect(find.text('No ratings yet'), findsOneWidget);
+    expect(find.textContaining('names and written comments are not shown'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
   });
 
   test('Units convert to base units the same way as the catalog migration', () {

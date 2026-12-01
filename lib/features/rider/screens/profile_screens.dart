@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/delivery_partner_model.dart';
+import '../../../models/review_models.dart';
+import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../controllers/rider_profile_repository.dart';
 import '../controllers/rider_session.dart';
@@ -70,7 +72,7 @@ class RiderProfileTab extends StatelessWidget {
                       decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(16)),
                       child: Row(
                         children: [
-                          _stat(r.rating.toStringAsFixed(1), 'Rating', icon: Icons.star_rounded),
+                          _stat(r.ratingLabel, 'Rating', icon: Icons.star_rounded),
                           _divider(),
                           _stat('${r.totalDeliveries}', 'Deliveries'),
                           _divider(),
@@ -93,6 +95,8 @@ class RiderProfileTab extends StatelessWidget {
                     ]),
                     const SizedBox(height: 12),
                     _group([
+                      _MenuTile(Icons.star_outline_rounded, 'Customer feedback', 'Your rating and what customers liked',
+                          () => _go(context, const RiderFeedbackScreen())),
                       _MenuTile(Icons.support_agent_rounded, 'Help & support', 'FAQs, store support, emergency', () => _go(context, const RiderSupportScreen())),
                     ]),
                     const SizedBox(height: 12),
@@ -669,6 +673,155 @@ class _RiderBankScreenState extends _ProfileFormState<RiderBankScreen> {
 }
 
 /// 6.6 Support / Help.
+/// The rider's ratings from customers: average, star breakdown, feedback
+/// tags and recent ratings. Customer names and written comments are never
+/// shown to riders (the database does not send them).
+class RiderFeedbackScreen extends StatefulWidget {
+  const RiderFeedbackScreen({super.key});
+
+  @override
+  State<RiderFeedbackScreen> createState() => _RiderFeedbackScreenState();
+}
+
+class _RiderFeedbackScreenState extends State<RiderFeedbackScreen> {
+  RiderFeedback? _fb;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    SupabaseService().getMyRiderFeedback().then((f) {
+      if (mounted) {
+        setState(() {
+          _fb = f;
+          _loading = false;
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fb = _fb;
+    final none = fb == null || fb.ratingCount == 0 || fb.rating == null;
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      appBar: AppBar(title: const Text('Customer feedback')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(kRiderGutter),
+              children: [
+                RCard(
+                  child: Row(
+                    children: [
+                      const Icon(Icons.star_rounded, color: Color(0xFFE0A100), size: 40),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(none ? 'No ratings yet' : fb.rating!.toStringAsFixed(1),
+                                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
+                            Text(
+                              none
+                                  ? 'Customers can rate you after each delivery.'
+                                  : 'From ${fb.ratingCount} customer rating${fb.ratingCount == 1 ? '' : 's'}',
+                              style: const TextStyle(color: AppColors.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (!none) ...[
+                  const SizedBox(height: 16),
+                  const RSectionTitle('Star breakdown'),
+                  RCard(
+                    child: Column(
+                      children: [
+                        for (var s = 5; s >= 1; s--)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Row(
+                              children: [
+                                SizedBox(width: 28, child: Text('$s★', style: const TextStyle(fontWeight: FontWeight.w700))),
+                                Expanded(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      value: (fb.stars[s] ?? 0) / fb.ratingCount,
+                                      minHeight: 8,
+                                      backgroundColor: AppColors.divider,
+                                      color: const Color(0xFFE0A100),
+                                    ),
+                                  ),
+                                ),
+                                SizedBox(width: 32, child: Text('${fb.stars[s] ?? 0}', textAlign: TextAlign.end)),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (fb.tags.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    const RSectionTitle('What customers mentioned'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final e in (fb.tags.entries.toList()..sort((a, b) => b.value.compareTo(a.value))))
+                          Chip(
+                            avatar: Icon(
+                              RiderReviewTags.isPositive(e.key) ? Icons.thumb_up_alt_outlined : Icons.thumb_down_alt_outlined,
+                              size: 16,
+                              color: RiderReviewTags.isPositive(e.key) ? AppColors.primaryDeep : AppColors.error,
+                            ),
+                            label: Text('${RiderReviewTags.label(e.key)} · ${e.value}'),
+                          ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  const RSectionTitle('Recent ratings'),
+                  RCard(
+                    child: Column(
+                      children: [
+                        for (final r in fb.recent)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Row(
+                              children: [
+                                Text('${r.rating}★', style: const TextStyle(fontWeight: FontWeight.w800)),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    r.tags.isEmpty ? '—' : r.tags.map(RiderReviewTags.label).join(', '),
+                                    style: const TextStyle(color: AppColors.textBody),
+                                  ),
+                                ),
+                                if (r.date != null)
+                                  Text(qbFriendlyDate(r.date!), style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                const Text(
+                  'To keep feedback honest, customer names and written comments are not shown to delivery partners.',
+                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
 class RiderSupportScreen extends StatelessWidget {
   const RiderSupportScreen({super.key});
 

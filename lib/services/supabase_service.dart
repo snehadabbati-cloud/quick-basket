@@ -13,6 +13,7 @@ import '../models/order_model.dart';
 import '../models/delivery_area_model.dart';
 import '../models/delivery_partner_model.dart';
 import '../models/inventory_models.dart';
+import '../models/review_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -2235,6 +2236,139 @@ class SupabaseService {
       debugPrint('[SupabaseService] Error finding returnable item: $e');
     }
     return null;
+  }
+
+  // ==========================================
+  // RATINGS & REVIEWS (Phase 1; rules enforced in
+  // supabase/migrations/20261202000000_ratings_reviews.sql)
+  // ==========================================
+
+  /// Fires when reviews change anywhere (Admin Reviews page, ratings).
+  final ValueNotifier<int> reviewsNotifier = ValueNotifier<int>(0);
+  RealtimeChannel? _reviewsChannel;
+
+  void _subscribeReviewsRealtime() {
+    if (!_isInitialized || _reviewsChannel != null) return;
+    try {
+      _reviewsChannel = client
+          .channel('qb-reviews')
+          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'rider_reviews',
+              callback: (_) => reviewsNotifier.value++)
+          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'product_reviews',
+              callback: (_) => reviewsNotifier.value++)
+          .subscribe();
+    } catch (e) {
+      debugPrint('[SupabaseService] Reviews realtime unavailable: $e');
+    }
+  }
+
+  /// Ratings only exist for orders stored in Supabase (not offline demo orders).
+  bool canRateOrder(OrderModel order) =>
+      _isInitialized && _isUuid(order.id) && order.status == OrderStatus.delivered;
+
+  /// What the signed-in customer has rated for [orderId] and what they can
+  /// still add or edit. Null when unavailable (offline, not their order).
+  Future<OrderReviewState?> getOrderReview(String orderId) async {
+    if (!_isInitialized || !_isUuid(orderId)) return null;
+    try {
+      final res = await client.rpc('my_order_review', params: {'p_order_id': orderId});
+      return OrderReviewState.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading order review: $e');
+      return null;
+    }
+  }
+
+  /// Submits (or, within 24 hours, edits) the customer's ratings for an order.
+  /// [rider] is {rating, tags, comment}; [products] is a list of
+  /// {variant_id, rating, comment}. Throws [InventoryException] with a
+  /// readable message when the database refuses.
+  Future<OrderReviewState> submitOrderReview({
+    required String orderId,
+    Map<String, dynamic>? rider,
+    List<Map<String, dynamic>>? products,
+  }) async {
+    if (!_isInitialized) {
+      throw const InventoryException('OFFLINE', 'Ratings need a connection to Quick Basket.');
+    }
+    try {
+      final res = await client.rpc('submit_order_review', params: {
+        'p_order_id': orderId,
+        'p_rider': rider,
+        'p_products': (products == null || products.isEmpty) ? null : products,
+      });
+      notifyInventoryChanged(); // product ratings changed
+      reviewsNotifier.value++;
+      return OrderReviewState.fromJson(Map<String, dynamic>.from(res as Map));
+    } on PostgrestException catch (e) {
+      throw _orderError(e) ?? InventoryException('ERROR', e.message);
+    }
+  }
+
+  /// Visible reviews for a product, newest first (no customer identity).
+  Future<List<PublicProductReview>> getProductReviews(String productId, {int limit = 10}) async {
+    if (!_isInitialized || !_isUuid(productId)) return [];
+    try {
+      final res = await client
+          .from('public_product_reviews')
+          .select()
+          .eq('product_id', productId)
+          .order('created_at', ascending: false)
+          .limit(limit);
+      return (res as List<dynamic>)
+          .map((j) => PublicProductReview.fromJson(Map<String, dynamic>.from(j as Map)))
+          .toList();
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading product reviews: $e');
+      return [];
+    }
+  }
+
+  /// The signed-in rider's own feedback summary (no comments, no customers).
+  Future<RiderFeedback?> getMyRiderFeedback() async {
+    if (!_isInitialized) return null;
+    try {
+      final res = await client.rpc('my_rider_feedback');
+      return RiderFeedback.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading rider feedback: $e');
+      return null;
+    }
+  }
+
+  /// All reviews for the Admin Reviews page (staff only), newest first.
+  Future<List<AdminReview>> getAdminReviews({int limit = 300}) async {
+    if (!_isInitialized) return [];
+    _subscribeReviewsRealtime();
+    try {
+      final res = await client.from('admin_reviews').select().order('created_at', ascending: false).limit(limit);
+      return (res as List<dynamic>).map((j) => AdminReview.fromJson(Map<String, dynamic>.from(j as Map))).toList();
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading admin reviews: $e');
+      return [];
+    }
+  }
+
+  /// Hide (with a reason) or restore a review. Staff only; hidden reviews do
+  /// not count toward ratings.
+  Future<void> setReviewHidden({
+    required String kind,
+    required String reviewId,
+    required bool hidden,
+    String? reason,
+  }) async {
+    try {
+      await client.rpc('set_review_hidden', params: {
+        'p_kind': kind,
+        'p_review_id': reviewId,
+        'p_hidden': hidden,
+        'p_reason': reason,
+      });
+      reviewsNotifier.value++;
+      notifyInventoryChanged();
+    } on PostgrestException catch (e) {
+      throw _orderError(e) ?? InventoryException('ERROR', e.message);
+    }
   }
 
   /// Change a variant's low-stock threshold (staff only).

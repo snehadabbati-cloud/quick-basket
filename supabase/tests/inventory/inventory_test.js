@@ -450,6 +450,117 @@ async function expectError(name, fn, code) {
        (await as(riderUserA, `UPDATE delivery_partners SET rating = 5, total_deliveries = 999 WHERE id = $1`, [riderA])).rowCount === 0);
     }
 
+    // ------------------------------------------------------------ Phase 1: ratings and reviews
+    console.log('\n9. Phase 1: ratings and reviews');
+    {
+    const buyer = customers[30], other = customers[31];
+    const rvRiderUser = await mkUser(null, '+919876500001');
+    const rvRider = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Kiran Das', '+91 98765 00001', 'TS 09 ZZ 1') RETURNING id`)).rows[0].id;
+    await as(rvRiderUser, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1'), chips = await V('VAR-6-1'), onion = await V('VAR-9-1');
+    const delivered = async (items, total, ago = null) => {
+      const o = await order(buyer, items, { item_total: total });
+      await as(staff, `UPDATE orders SET rider_id = $2, rider_name = 'Kiran Das', order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [o.id, rvRider]);
+      await as(rvRiderUser, `SELECT set_delivery_stage($1, 'picked_up')`, [o.id]);
+      const otp = (await db.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [o.id])).rows[0].delivery_otp;
+      const r = (await as(rvRiderUser, `SELECT verify_doorstep_otp($1, $2) AS r`, [o.id, otp])).rows[0].r;
+      if (!r.success) throw new Error('delivery failed: ' + r.error);
+      if (ago) await db.query(`UPDATE orders SET delivered_at = NOW() - $2::interval WHERE id = $1`, [o.id, ago]);
+      return o;
+    };
+    const review = (uid, orderId, rider, products) => as(uid, `SELECT submit_order_review($1, $2::jsonb, $3::jsonb) AS r`,
+      [orderId, rider ? JSON.stringify(rider) : null, products ? JSON.stringify(products) : null]).then(r => r.rows[0].r);
+    const prod = async (sku) => (await db.query(`SELECT p.rating, p.review_count FROM products p JOIN product_variants v ON v.product_id = p.id WHERE v.sku = $1`, [sku])).rows[0];
+
+    const demoReset = await prod('VAR-9-1');
+    ok('Demo catalog ratings are replaced by real ones (no reviews yet = no rating)',
+       demoReset.rating === null && demoReset.review_count === 0, JSON.stringify(demoReset));
+
+    const undelivered = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: Number(milk.selling_price) });
+    await expectError('An order cannot be rated before it is delivered', async () =>
+      review(buyer, undelivered.id, { rating: 5 }), 'REVIEW_NOT_ALLOWED');
+
+    const o1 = await delivered([{ variant_id: milk.id, quantity: 1 }, { variant_id: chips.id, quantity: 2 }],
+      Number(milk.selling_price) + 2 * Number(chips.selling_price));
+    await expectError('Another customer cannot rate this order', async () => review(other, o1.id, { rating: 1 }), 'NOT_YOUR_ORDER');
+    await expectError('Anon cannot rate', async () => review(null, o1.id, { rating: 1 }), 'permission denied');
+    await expectError('Unknown quick-feedback tags are refused', async () =>
+      review(buyer, o1.id, { rating: 5, tags: ['bribed_me'] }), 'INVALID_TAG');
+    await expectError('Ratings must be 1-5 stars', async () => review(buyer, o1.id, { rating: 6 }), 'INVALID_RATING');
+    await expectError('Only products from this order can be reviewed', async () =>
+      review(buyer, o1.id, null, [{ variant_id: onion.id, rating: 5 }]), 'NOT_IN_ORDER');
+
+    const res = await review(buyer, o1.id,
+      { rating: 5, tags: ['on_time', 'polite'], comment: 'Very kind, called before arriving' },
+      [{ variant_id: milk.id, rating: 4, comment: 'Fresh' }, { variant_id: chips.id, rating: 2, comment: 'Packets were crushed' }]);
+    ok('The customer rates the rider (stars, tags, comment) and each product',
+       res.rider.rating === 5 && res.rider.editable === true && res.products.length === 2 && res.can_review === true);
+    const m = await prod('VAR-1-1'), c = await prod('VAR-6-1');
+    const rr = (await db.query(`SELECT rating, rating_count FROM delivery_partners WHERE id = $1`, [rvRider])).rows[0];
+    ok('Product and rider ratings are recalculated by the database',
+       Number(m.rating) === 4 && m.review_count === 1 && Number(c.rating) === 2 && c.review_count === 1
+       && Number(rr.rating) === 5 && rr.rating_count === 1,
+       `milk ${m.rating}/${m.review_count}, chips ${c.rating}/${c.review_count}, rider ${rr.rating}/${rr.rating_count}`);
+
+    const tk = (await db.query(`SELECT * FROM support_tickets WHERE source_kind = 'product_review' AND order_id = $1`, [o1.id])).rows;
+    ok('A 2-star review opens an internal support ticket automatically',
+       tk.length === 1 && tk[0].category === 'low_rating' && tk[0].is_internal === true && tk[0].status === 'open',
+       tk[0] && `${tk[0].ticket_number}: ${tk[0].subject}`);
+    ok('The customer cannot see internal tickets',
+       (await as(buyer, `SELECT count(*)::int n FROM support_tickets`)).rows[0].n === 0);
+    ok('Staff see the ticket', (await as(staff, `SELECT count(*)::int n FROM support_tickets WHERE id = $1`, [tk[0].id])).rows[0].n === 1);
+    await expectError('Customers cannot write reviews directly', async () =>
+      as(buyer, `INSERT INTO product_reviews (order_item_id, order_id, product_id, customer_id, rating)
+                 SELECT id, order_id, product_id, $2, 5 FROM order_items WHERE order_id = $1 LIMIT 1`, [o1.id, buyer]), 'row-level security');
+
+    // Editing
+    const edited = await review(buyer, o1.id, { rating: 2, tags: ['late'], comment: 'Came 40 minutes late' });
+    ok('Within 24 hours the customer can edit; the rider rating follows',
+       edited.rider.rating === 2 && Number((await db.query(`SELECT rating FROM delivery_partners WHERE id = $1`, [rvRider])).rows[0].rating) === 2);
+    ok('Lowering the rider rating to 2 stars opens a ticket for the rider review too',
+       (await db.query(`SELECT count(*)::int n FROM support_tickets WHERE source_kind = 'rider_review'`)).rows[0].n === 1);
+    await db.query(`UPDATE rider_reviews SET created_at = NOW() - INTERVAL '25 hours' WHERE order_id = $1`, [o1.id]);
+    await expectError('After 24 hours a review is final', async () => review(buyer, o1.id, { rating: 5 }), 'REVIEW_LOCKED');
+    const lockedState = (await as(buyer, `SELECT my_order_review($1) AS r`, [o1.id])).rows[0].r;
+    ok('The app is told which reviews can still be edited', lockedState.rider.editable === false && lockedState.products.every(p => p.editable));
+
+    const old = await delivered([{ variant_id: milk.id, quantity: 1 }], Number(milk.selling_price), '8 days');
+    await expectError('Orders cannot be rated more than 7 days after delivery', async () =>
+      review(buyer, old.id, { rating: 4 }), 'REVIEW_WINDOW_CLOSED');
+
+    // What riders and the public see
+    const fb = (await as(rvRiderUser, `SELECT my_rider_feedback() AS f`)).rows[0].f;
+    ok('The rider sees their rating, star counts and feedback tags',
+       Number(fb.rating) === 2 && fb.rating_count === 1 && fb.stars['2'] === 1 && fb.tags.late === 1, JSON.stringify(fb.tags));
+    ok('…but never written comments or customer identity',
+       !JSON.stringify(fb).includes('40 minutes') && fb.recent.every(x => !('comment' in x) && !('customer_id' in x)));
+    ok('Riders cannot read the review tables',
+       (await as(rvRiderUser, `SELECT count(*)::int n FROM rider_reviews`)).rows[0].n === 0
+       && (await as(rvRiderUser, `SELECT count(*)::int n FROM product_reviews`)).rows[0].n === 0);
+    const pub = (await as(null, `SELECT * FROM public_product_reviews WHERE variant_id = $1`, [chips.id])).rows;
+    ok('Anyone can read product reviews, marked as verified purchases, without customer identity',
+       pub.length === 1 && pub[0].verified_purchase === true && !('customer_id' in pub[0]) && pub[0].comment === 'Packets were crushed');
+
+    // Moderation
+    const chipsReview = (await db.query(`SELECT id FROM product_reviews WHERE order_id = $1 AND variant_id = $2`, [o1.id, chips.id])).rows[0].id;
+    await expectError('Customers cannot hide reviews', async () =>
+      as(buyer, `SELECT set_review_hidden('product', $1, true, 'x')`, [chipsReview]), 'NOT_AUTHORISED');
+    await expectError('Hiding a review needs a reason', async () =>
+      as(staff, `SELECT set_review_hidden('product', $1, true, '')`, [chipsReview]), 'REASON_REQUIRED');
+    await as(staff, `SELECT set_review_hidden('product', $1, true, 'Abusive language')`, [chipsReview]);
+    const hiddenProd = await prod('VAR-6-1');
+    ok('A hidden review disappears publicly and stops counting toward the rating',
+       hiddenProd.rating === null && hiddenProd.review_count === 0
+       && (await as(null, `SELECT count(*)::int n FROM public_product_reviews WHERE id = $1`, [chipsReview])).rows[0].n === 0);
+    await as(staff, `SELECT set_review_hidden('product', $1, false)`, [chipsReview]);
+    ok('Restoring it brings the rating back', Number((await prod('VAR-6-1')).rating) === 2);
+    const adm = (await as(staff, `SELECT kind, ticket_number FROM admin_reviews WHERE order_id = $1`, [o1.id])).rows;
+    ok('Staff get every review with its ticket in the Admin Reviews list',
+       adm.length === 3 && adm.filter(a => a.ticket_number).length === 2);
+    ok('Customers and anon cannot use the admin review list',
+       (await as(buyer, `SELECT count(*)::int n FROM admin_reviews`)).rows[0].n === 0);
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT

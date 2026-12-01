@@ -141,6 +141,21 @@ class InventoryException implements Exception {
         return InventoryException(code, details ?? 'That part of the order cannot be changed.');
       case 'NOT_A_RIDER':
         return InventoryException(code, details ?? 'This number is not registered as a Quick Basket delivery partner.');
+      // Ratings & reviews (Phase 1)
+      case 'REVIEW_NOT_ALLOWED':
+        return InventoryException(code, details ?? "This order can't be rated.");
+      case 'REVIEW_WINDOW_CLOSED':
+        return const InventoryException('REVIEW_WINDOW_CLOSED', 'Orders can be rated within 7 days of delivery.');
+      case 'REVIEW_LOCKED':
+        return const InventoryException('REVIEW_LOCKED', 'Reviews can be edited for 24 hours after you submit them.');
+      case 'INVALID_RATING':
+        return const InventoryException('INVALID_RATING', 'Choose 1 to 5 stars.');
+      case 'INVALID_TAG':
+        return const InventoryException('INVALID_TAG', "One of the feedback options isn't recognised.");
+      case 'NOT_IN_ORDER':
+        return const InventoryException('NOT_IN_ORDER', 'You can only review products from this order.');
+      case 'REASON_REQUIRED':
+        return const InventoryException('REASON_REQUIRED', 'Give a reason for hiding this review.');
       case 'RIDER_ALREADY_LINKED':
         return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
@@ -155,6 +170,8 @@ class InventoryException implements Exception {
     'SIGN_IN_REQUIRED', 'NOT_YOUR_ORDER', 'CANCEL_WINDOW_CLOSED', 'NOT_ASSIGNED_TO_YOU', 'ORDER_CLOSED',
     'ORDER_FIELD_PROTECTED', 'NOT_A_RIDER', 'RIDER_ALREADY_LINKED', 'ORDER_NOT_FOUND', 'INVALID_STAGE',
     'INVALID_STATUS', 'UNKNOWN_RIDER',
+    'REVIEW_NOT_ALLOWED', 'REVIEW_WINDOW_CLOSED', 'REVIEW_LOCKED', 'INVALID_RATING', 'INVALID_TAG',
+    'NOT_IN_ORDER', 'REASON_REQUIRED', 'UNKNOWN_REVIEW', 'INVALID_KIND',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

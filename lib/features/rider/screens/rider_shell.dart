@@ -593,7 +593,7 @@ class _PerformanceCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              metric(perf.rating.toStringAsFixed(1), 'Rating', perf.rating / 5, AppColors.accent),
+              metric(perf.ratingLabel, 'Rating', perf.hasRating ? perf.rating / 5 : null, AppColors.accent),
               metric(RiderFormat.pct(perf.acceptanceRate), 'Acceptance', perf.acceptanceRate, AppColors.primary),
               metric(RiderFormat.pct(perf.onTimeRate), 'On-time', perf.onTimeRate, AppColors.info),
               metric(RiderFormat.pct(perf.completionRate), 'Completion', perf.completionRate, AppColors.primaryAccent),

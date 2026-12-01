@@ -13,6 +13,7 @@ import '../pages/admin_orders_board.dart';
 import '../pages/admin_overview_page.dart';
 import '../pages/admin_products_page.dart';
 import '../pages/admin_reports_page.dart';
+import '../pages/admin_reviews_page.dart';
 import '../pages/admin_settings_page.dart';
 import '../widgets/admin_order_details_dialog.dart';
 import '../widgets/assign_rider_dialog.dart';
@@ -469,6 +470,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           orders: _orders,
           onOpenOrder: _openOrderDetails,
         );
+      case AdminSection.reviews:
+        return const AdminReviewsPage();
       case AdminSection.settings:
         return AdminSettingsPage(
           managerData: widget.managerData,

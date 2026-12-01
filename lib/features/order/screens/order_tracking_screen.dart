@@ -5,6 +5,7 @@ import '../../../models/order_model.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../widgets/order_card.dart';
+import '../widgets/rate_order_sheet.dart';
 
 /// Live order tracking (PRD 4.10)
 ///
@@ -492,6 +493,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                           _riderCard(shadow: true),
                           const SizedBox(height: 12),
                           if (!_isDelivered) ...[_otpCard(), const SizedBox(height: 12)],
+                          if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 12)],
                         ],
                         _timelineCard(),
                         const SizedBox(height: 12),
@@ -1009,6 +1011,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                       const SizedBox(height: 16),
                                     ],
                                     if (!_isCancelled) ...[_riderCard(), const SizedBox(height: 16)],
+                                    if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 16)],
                                     _timelineCard(),
                                     const SizedBox(height: 16),
                                     _summaryCard(showHelp: true),

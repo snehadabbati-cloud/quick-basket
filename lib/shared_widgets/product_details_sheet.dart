@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../core/constants/app_colors.dart';
 import '../models/product_model.dart';
+import '../models/review_models.dart';
+import '../services/supabase_service.dart';
 import 'qb_ui.dart';
 
 /// Product Details Modal Bottom Sheet conforming to PRD Section 4.6
@@ -138,7 +140,7 @@ class _ProductDetailsSheetState extends State<ProductDetailsSheet> {
                     const Icon(Icons.star_rounded, size: 16, color: Color(0xFFE0A100)),
                     const SizedBox(width: 2),
                     Text(
-                      '${product.rating.toStringAsFixed(1)}${product.reviewCount > 0 ? ' (${product.reviewCount})' : ''}',
+                      product.ratingLabel,
                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.textBody),
                     ),
                   ],
@@ -305,6 +307,8 @@ class _ProductDetailsSheetState extends State<ProductDetailsSheet> {
                     _Guarantee(Icons.replay_rounded, 'Easy\nreturns'),
                   ],
                 ),
+                const SizedBox(height: 16),
+                _ProductReviews(product: product),
               ],
             ),
           ),
@@ -420,6 +424,99 @@ class _Guarantee extends StatelessWidget {
         const SizedBox(width: 6),
         Text(text, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary, height: 1.2)),
       ],
+    );
+  }
+}
+
+/// Ratings & reviews from verified buyers (no names). Shown only when the
+/// product comes from Supabase.
+class _ProductReviews extends StatefulWidget {
+  final ProductModel product;
+  const _ProductReviews({required this.product});
+
+  @override
+  State<_ProductReviews> createState() => _ProductReviewsState();
+}
+
+class _ProductReviewsState extends State<_ProductReviews> {
+  List<PublicProductReview>? _reviews;
+
+  @override
+  void initState() {
+    super.initState();
+    SupabaseService().getProductReviews(widget.product.id).then((r) {
+      if (mounted) setState(() => _reviews = r);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.product;
+    final reviews = _reviews;
+    // Offline demo catalog: no review data to show.
+    if (reviews == null || !SupabaseService().isInitialized) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: AppColors.background, borderRadius: BorderRadius.circular(16)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(child: Text('Ratings & reviews', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800))),
+              const Icon(Icons.star_rounded, size: 16, color: Color(0xFFE0A100)),
+              const SizedBox(width: 2),
+              Text(p.ratingLabel, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (reviews.isEmpty)
+            const Text('No reviews yet. Customers can review a product after it is delivered.',
+                style: TextStyle(fontSize: 13, color: AppColors.textSecondary))
+          else
+            for (final r in reviews)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 6,
+                      runSpacing: 2,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (var i = 1; i <= 5; i++)
+                              Icon(i <= r.rating ? Icons.star_rounded : Icons.star_outline_rounded,
+                                  size: 15, color: const Color(0xFFE0A100)),
+                          ],
+                        ),
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.verified_rounded, size: 14, color: AppColors.primary),
+                            SizedBox(width: 3),
+                            Text('Verified purchase',
+                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppColors.primaryDeep)),
+                          ],
+                        ),
+                        if (r.createdAt != null)
+                          Text('${r.variantUnit != null ? '${r.variantUnit} · ' : ''}${qbFriendlyDate(r.createdAt!)}${r.edited ? ' · edited' : ''}',
+                              style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary)),
+                      ],
+                    ),
+                    if ((r.comment ?? '').isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(r.comment!, style: const TextStyle(fontSize: 13, color: AppColors.textBody, height: 1.45)),
+                      ),
+                  ],
+                ),
+              ),
+        ],
+      ),
     );
   }
 }

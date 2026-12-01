@@ -385,7 +385,7 @@ class _AssignRiderDialogState extends State<AssignRiderDialog> {
                                                   ),
                                                   const SizedBox(width: 8),
                                                   Text(
-                                                    '⭐ ${rider.rating.toStringAsFixed(1)}',
+                                                    '⭐ ${rider.ratingLabel}',
                                                     style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFFF57C00)),
                                                   ),
                                                 ],
