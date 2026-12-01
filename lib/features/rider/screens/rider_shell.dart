@@ -20,6 +20,11 @@ class RiderShell extends StatefulWidget {
   final bool autoOpenRequests;
   const RiderShell({super.key, this.initialTab = 0, this.autoOpenRequests = true});
 
+  /// How many dashboards are alive in the navigator (normally 0 or 1).
+  /// Screens below the top stay mounted, so this tells "Back to home"
+  /// whether there is a dashboard to return to.
+  static int openCount = 0;
+
   @override
   State<RiderShell> createState() => _RiderShellState();
 }
@@ -32,6 +37,7 @@ class _RiderShellState extends State<RiderShell> {
   @override
   void initState() {
     super.initState();
+    RiderShell.openCount++;
     _session.startSync();
     _session.addListener(_onSession);
     WidgetsBinding.instance.addPostFrameCallback((_) => _onSession());
@@ -39,6 +45,7 @@ class _RiderShellState extends State<RiderShell> {
 
   @override
   void dispose() {
+    RiderShell.openCount--;
     _session.removeListener(_onSession);
     _session.stopSync();
     super.dispose();

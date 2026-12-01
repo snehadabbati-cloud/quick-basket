@@ -9,7 +9,25 @@ import 'rider_otp_screen.dart';
 import 'rider_shell.dart';
 
 /// Route helper: every rider page is shown at phone width on wide screens.
-Route<T> riderRoute<T>(Widget page) => MaterialPageRoute<T>(builder: (_) => RiderFrame(child: page));
+Route<T> riderRoute<T>(Widget page, {String? name}) =>
+    MaterialPageRoute<T>(settings: RouteSettings(name: name), builder: (_) => RiderFrame(child: page));
+
+/// Route name of the rider dashboard, so "home" can find it in the stack.
+const String kRiderHomeRoute = 'rider-home';
+
+/// The rider dashboard (Home · Orders · Earnings · Profile).
+Route<void> riderHomeRoute() => riderRoute<void>(const RiderShell(), name: kRiderHomeRoute);
+
+/// Back to the rider dashboard — never past it into the customer app, which
+/// sits underneath when the rider app is opened from the storefront.
+void goToRiderHome(BuildContext context) {
+  final nav = Navigator.of(context);
+  if (RiderShell.openCount > 0) {
+    nav.popUntil((r) => r.settings.name == kRiderHomeRoute || r.isFirst);
+  } else {
+    nav.pushAndRemoveUntil(riderHomeRoute(), (r) => false);
+  }
+}
 
 /// 1.1 Rider Login — registered mobile number → Supabase phone OTP.
 /// Restores an existing session automatically.
@@ -42,7 +60,7 @@ class _RiderLoginScreenState extends State<RiderLoginScreen> {
     final ok = await RiderSession().restore();
     if (!mounted) return;
     if (ok) {
-      Navigator.of(context).pushReplacement(riderRoute(const RiderShell()));
+      Navigator.of(context).pushReplacement(riderHomeRoute());
     } else {
       setState(() => _restoring = false);
     }

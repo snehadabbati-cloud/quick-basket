@@ -1,4 +1,5 @@
 import http.server
+import socket
 import socketserver
 import os
 import sys
@@ -30,14 +31,38 @@ class NoCacheHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def end_headers(self):
+        # On the app page itself, tell the browser to drop every file it cached
+        # for this site (e.g. an old main.dart.js saved by an earlier server),
+        # so a normal reload always runs the latest build. "cache" leaves
+        # cookies, local storage and sign-in untouched.
+        if self.path.split('?')[0] in ('/', '/index.html'):
+            self.send_header('Clear-Site-Data', '"cache"')
         self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
         super().end_headers()
 
 socketserver.TCPServer.allow_reuse_address = True
+# Threaded: a single-threaded server lets one open browser connection (e.g. an
+# admin tab) block every other request, so other pages hang and never open.
+socketserver.ThreadingTCPServer.daemon_threads = True
+
+
+class DualStackServer(socketserver.ThreadingTCPServer):
+    """Listens on IPv6 and IPv4. On Windows 'localhost' tries ::1 first; an
+    IPv4-only server makes every request wait ~2 s for that to time out."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except (AttributeError, OSError):
+            pass
+        super().server_bind()
+
+
 try:
-    with socketserver.TCPServer(("", PORT), NoCacheHTTPRequestHandler) as httpd:
+    with DualStackServer(("::", PORT), NoCacheHTTPRequestHandler) as httpd:
         print(f"Quick Basket server running at http://localhost:{PORT} with cache-busting headers")
         sys.stdout.flush()
         httpd.serve_forever()

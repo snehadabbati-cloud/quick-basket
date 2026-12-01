@@ -18,6 +18,8 @@ import 'package:quick_basket/features/rider/screens/rider_shell.dart';
 import 'package:quick_basket/services/supabase_service.dart';
 import 'package:quick_basket/models/order_model.dart';
 import 'package:quick_basket/models/cart_item_model.dart';
+import 'package:quick_basket/models/inventory_models.dart';
+import 'package:quick_basket/models/product_model.dart';
 import 'package:quick_basket/models/address_model.dart';
 import 'package:quick_basket/models/delivery_area_model.dart';
 import 'package:quick_basket/models/delivery_partner_model.dart';
@@ -132,7 +134,10 @@ void main() {
 
     expect(find.text('STORE STAFF PORTAL'), findsOneWidget);
     expect(find.text('Sign in to dashboard'), findsOneWidget);
-    expect(find.text('Use demo manager account'), findsOneWidget);
+    // Staff sign in with a real Supabase Auth account; no built-in
+    // credentials or demo shortcut ship in the app.
+    expect(find.text('Use demo manager account'), findsNothing);
+    expect(find.textContaining('admin123'), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
@@ -336,23 +341,79 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('Atomic stock decrement on order placement and auto-restoral on 60s cancellation', (WidgetTester tester) async {
+  test('Inventory values are read from the database: available = shelf - reserved', () {
+    final v = ProductVariant.fromJson({
+      'id': 'v1', 'product_id': 'p1', 'unit': '1 Litre', 'mrp': 60, 'selling_price': 54,
+      'stock_quantity': 30, 'reserved_quantity': 3, 'pack_size': 1000, 'base_unit': 'ml', 'reorder_level': 15, 'sku': 'VAR-1-2',
+    });
+    expect(v.shelfQuantity, 30);
+    expect(v.reservedQuantity, 3);
+    expect(v.stockQuantity, 27, reason: 'customers can buy shelf minus reserved');
+    expect(v.isOutOfStock, isFalse);
+
+    final allReserved = ProductVariant.fromJson({
+      'id': 'v2', 'product_id': 'p1', 'unit': '200 ml', 'mrp': 55, 'selling_price': 49,
+      'stock_quantity': 5, 'reserved_quantity': 5,
+    });
+    expect(allReserved.stockQuantity, 0);
+    expect(allReserved.isOutOfStock, isTrue, reason: 'stock held for orders cannot be sold again');
+  });
+
+  test('Shared pool: 1 kg and 2 kg onion packs sell from one physical stock', () {
+    final onions = ProductModel.fromJson({
+      'id': 'p9', 'name': 'Fresh Red Onions', 'category_id': 'c1', 'image_url': '',
+      'brands': {'name': 'Farm Fresh'},
+      'inventory_mode': 'shared', 'stock_base_unit': 'g',
+      'shared_stock': 40000, 'shared_reserved': 1000, 'shared_reorder_level': 15000,
+      'variants': [
+        {'id': 'b', 'product_id': 'p9', 'unit': '2 kg', 'mrp': 90, 'selling_price': 65, 'stock_quantity': 0, 'pack_size': 2000, 'base_unit': 'g', 'sku': 'VAR-9-2'},
+        {'id': 'a', 'product_id': 'p9', 'unit': '1 kg', 'mrp': 45, 'selling_price': 34, 'stock_quantity': 0, 'pack_size': 1000, 'base_unit': 'g', 'sku': 'VAR-9-1'},
+      ],
+    });
+    expect(onions.brand, 'Farm Fresh');
+    expect(onions.isSharedStock, isTrue);
+    expect(onions.sharedAvailable, 39000);
+    expect(onions.defaultVariant.unit, '1 kg', reason: 'catalog order is kept');
+    expect(onions.variants.firstWhere((v) => v.unit == '1 kg').stockQuantity, 39);
+    expect(onions.variants.firstWhere((v) => v.unit == '2 kg').stockQuantity, 19);
+  });
+
+  test('Database refusals become clear messages', () {
+    final short = InventoryException.fromDatabase(
+      'INSUFFICIENT_STOCK',
+      '[{"name":"Cold Pressed Tender Coconut Water","unit":"200 ml","requested":3,"available":1}]',
+    );
+    expect(short.message, 'Only 1 left of Cold Pressed Tender Coconut Water (200 ml)');
+    expect(short.shortItems.single['requested'], 3);
+    expect(InventoryException.fromDatabase('INSUFFICIENT_STOCK', '[{"name":"Spinach","available":0}]').message,
+        'Spinach is out of stock');
+    expect(InventoryException.fromDatabase('BELOW_RESERVED', '{"reserved":4,"unit":"pack"}').message,
+        contains('reserved for placed orders'));
+    expect(InventoryException.isInventoryCode('INSUFFICIENT_STOCK'), isTrue);
+    expect(InventoryException.isInventoryCode('duplicate key'), isFalse);
+  });
+
+  test('Units convert to base units the same way as the catalog migration', () {
+    expect(StockUnits.parse('2 kg'), (2000, 'g'));
+    expect(StockUnits.parse('1 Litre'), (1000, 'ml'));
+    expect(StockUnits.parse('500 g (3-4 pcs)'), (500, 'g'));
+    expect(StockUnits.parse('Pack of 6 Cans'), (6, 'pc'));
+    expect(StockUnits.parse('Pack of 4 x 75 g'), (300, 'g'));
+    expect(StockUnits.parse('1.2 kg'), (1200, 'g'));
+    expect(StockUnits.base(80000, 'g'), '80 kg');
+    expect(StockUnits.base(1500, 'ml'), '1.5 L');
+    expect(StockUnits.base(250, 'g'), '250 g');
+    expect(StockUnits.packs(1), '1 pack');
+  });
+
+  testWidgets('Customer cancellation within 60s works; the app never edits stock itself', (WidgetTester tester) async {
     useSize(tester, const Size(1440, 900));
 
-    // Reset prod-7 stock to 2
-    await SupabaseService().updateProductStock('prod-7', 'var-7-1', 2);
-    final initialProducts = await SupabaseService().getProducts();
-    final initialCoconut = initialProducts.firstWhere((p) => p.id == 'prod-7');
-    expect(initialCoconut.defaultVariant.stockQuantity, 2);
-    expect(initialCoconut.defaultVariant.isOutOfStock, isFalse);
+    final products = await SupabaseService().getProducts();
+    final coconut = products.firstWhere((p) => p.id == 'prod-7');
+    final stockBefore = coconut.defaultVariant.stockQuantity;
 
-    // Place an order for 2 units of prod-7
-    final cartItem = CartItemModel(
-      product: initialCoconut,
-      variant: initialCoconut.defaultVariant,
-      quantity: 2,
-    );
-
+    final cartItem = CartItemModel(product: coconut, variant: coconut.defaultVariant, quantity: 1);
     final order = await SupabaseService().createOrder(
       userId: 'test-user-inventory',
       address: AddressModel(
@@ -365,70 +426,36 @@ void main() {
         pincode: '560001',
       ),
       items: [cartItem],
-      itemTotal: 98.0,
+      itemTotal: 49.0,
       deliveryFee: 0.0,
       packagingFee: 5.0,
       tipAmount: 0.0,
       couponDiscount: 0.0,
-      grandTotal: 103.0,
+      grandTotal: 54.0,
       paymentMethod: 'upi',
     );
-
     expect(order, isNotNull);
 
-    // 1. Verify stock decremented to 0
-    final productsAfterOrder = await SupabaseService().getProducts();
-    final orderedCoconut = productsAfterOrder.firstWhere((p) => p.id == 'prod-7');
-    expect(orderedCoconut.defaultVariant.stockQuantity, 0);
-    expect(orderedCoconut.defaultVariant.isOutOfStock, isTrue);
+    // Stock is reserved by the database (place_order); with no database the
+    // app must not invent stock changes of its own.
+    final afterOrder = (await SupabaseService().getProducts()).firstWhere((p) => p.id == 'prod-7');
+    expect(afterOrder.defaultVariant.stockQuantity, stockBefore);
 
-    // 2. Ordering an out-of-stock product should be blocked
-    expect(
-      () => SupabaseService().createOrder(
-        userId: 'test-user-inventory',
-        address: AddressModel(
-          id: 'addr-inv-1',
-          userId: 'test-user-inventory',
-          type: 'Home',
-          flatHouseNumber: '101',
-          areaStreet: 'MG Road',
-          city: 'Bengaluru',
-          pincode: '560001',
-        ),
-        items: [cartItem],
-        itemTotal: 98.0,
-        deliveryFee: 0.0,
-        packagingFee: 5.0,
-        tipAmount: 0.0,
-        couponDiscount: 0.0,
-        grandTotal: 103.0,
-        paymentMethod: 'upi',
-      ),
-      throwsA(isA<Exception>()),
-    );
-
-    // 3. Test OrderTrackingScreen cancellation UI
     await tester.pumpWidget(MaterialApp(home: OrderTrackingScreen(order: order!)));
     await tester.pumpAndSettle();
 
-    // Verify cancellation button is present in the 60s window
     expect(find.text('Cancel'), findsWidgets);
     await tester.tap(find.text('Cancel').first);
     await tester.pumpAndSettle();
-
-    // Confirm cancel in dialog
     expect(find.text('Cancel Order?'), findsOneWidget);
     await tester.tap(find.text('Yes, cancel order'));
     await tester.pumpAndSettle();
 
-    // 4. Verify order is cancelled and stock is automatically restored to 2
     expect(find.textContaining('You cancelled this order'), findsWidgets);
     expect(find.text('This order was cancelled by you'), findsOneWidget);
 
-    final productsAfterCancel = await SupabaseService().getProducts();
-    final restoredCoconut = productsAfterCancel.firstWhere((p) => p.id == 'prod-7');
-    expect(restoredCoconut.defaultVariant.stockQuantity, 2);
-    expect(restoredCoconut.defaultVariant.isOutOfStock, isFalse);
+    final afterCancel = (await SupabaseService().getProducts()).firstWhere((p) => p.id == 'prod-7');
+    expect(afterCancel.defaultVariant.stockQuantity, stockBefore);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();

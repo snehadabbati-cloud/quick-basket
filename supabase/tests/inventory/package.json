@@ -1,0 +1,12 @@
+{
+  "name": "quick-basket-inventory-db-tests",
+  "private": true,
+  "description": "Runs every Supabase migration on a throwaway Postgres 17 and tests reservations, concurrency, lifecycle, security and stock history.",
+  "scripts": {
+    "test": "node inventory_test.js"
+  },
+  "devDependencies": {
+    "embedded-postgres": "17.12.0-beta.19",
+    "pg": "^8.13.0"
+  }
+}

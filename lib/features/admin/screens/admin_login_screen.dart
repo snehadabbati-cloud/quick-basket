@@ -28,9 +28,9 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
     super.dispose();
   }
 
-  Future<void> _handleStaffLogin({String? prefillEmail, String? prefillPass}) async {
-    final email = prefillEmail ?? _emailController.text.trim();
-    final password = prefillPass ?? _passwordController.text;
+  Future<void> _handleStaffLogin() async {
+    final email = _emailController.text.trim();
+    final password = _passwordController.text;
 
     if (email.isEmpty || password.isEmpty) {
       setState(() => _errorMessage = 'Please enter both staff email and password.');
@@ -228,19 +228,6 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
             child: _isLoading
                 ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                 : const Text('Sign in to dashboard'),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: _isLoading
-                ? null
-                : () {
-                    _emailController.text = 'manager@quickbasket.com';
-                    _passwordController.text = 'admin123';
-                    _handleStaffLogin(prefillEmail: 'manager@quickbasket.com', prefillPass: 'admin123');
-                  },
-            icon: const Icon(Icons.bolt_rounded, size: 18),
-            label: const Text('Use demo manager account'),
-            style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
           ),
           const SizedBox(height: 16),
           Container(

@@ -117,7 +117,6 @@ class _HomeScreenState extends State<HomeScreen> {
     // Cross-tab sync timer: periodically polls shared storage for real-time updates
     _ordersSyncTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
       if (mounted) {
-        SupabaseService().checkStockOverridesChanged();
         if (_currentNavIndex == 3) {
           _loadUserOrders(silent: true);
         }

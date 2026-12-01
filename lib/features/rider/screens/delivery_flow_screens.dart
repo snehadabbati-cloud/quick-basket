@@ -22,7 +22,7 @@ void openDeliveryStage(BuildContext context, OrderModel order) {
 
 void _replace(BuildContext context, Widget page) => Navigator.of(context).pushReplacement(riderRoute(page));
 void _push(BuildContext context, Widget page) => Navigator.of(context).push(riderRoute(page));
-void _home(BuildContext context) => Navigator.of(context).popUntil((r) => r.isFirst);
+void _home(BuildContext context) => goToRiderHome(context);
 
 /// Rebuilds with the latest copy of [orderId]; shows an "ended" state if the
 /// order was cancelled / un-assigned while the screen was open.
@@ -1144,7 +1144,11 @@ class _DeliveryOtpScreenState extends State<DeliveryOtpScreen> {
     final res = await RiderSession().verifyDeliveryOtp(o, _otp);
     if (!mounted) return;
     if (res['success'] == true) {
-      Navigator.of(context).pushAndRemoveUntil(riderRoute(DeliverySuccessScreen(orderId: o.id)), (r) => r.isFirst);
+      // Keep the rider dashboard underneath so "Back to home" returns to it.
+      Navigator.of(context).pushAndRemoveUntil(
+        riderRoute(DeliverySuccessScreen(orderId: o.id)),
+        (r) => r.settings.name == kRiderHomeRoute || r.isFirst,
+      );
       return;
     }
     setState(() {

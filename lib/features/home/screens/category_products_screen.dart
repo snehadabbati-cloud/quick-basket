@@ -65,12 +65,8 @@ class _CategoryProductsScreenState extends State<CategoryProductsScreen> {
     _dynamicSubcategories = List.from(_category.subcategories);
     _products = List.from(widget.allProducts);
     _loadSubcategories();
+    // Stock changes arrive through Supabase Realtime (inventoryNotifier).
     SupabaseService().inventoryNotifier.addListener(_onInventoryChanged);
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
-      if (mounted) {
-        SupabaseService().checkStockOverridesChanged();
-      }
-    });
   }
 
   void _onInventoryChanged() async {

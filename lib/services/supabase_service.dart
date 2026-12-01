@@ -12,6 +12,7 @@ import '../models/address_model.dart';
 import '../models/order_model.dart';
 import '../models/delivery_area_model.dart';
 import '../models/delivery_partner_model.dart';
+import '../models/inventory_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -120,6 +121,7 @@ class SupabaseService {
       );
       _isInitialized = true;
       debugPrint('[SupabaseService] Supabase successfully connected: ${SupabaseConfig.supabaseUrl}');
+      _subscribeInventoryRealtime();
     } catch (e) {
       debugPrint('[SupabaseService] Error initializing Supabase: $e');
     }
@@ -729,6 +731,12 @@ class SupabaseService {
     }
   }
 
+  bool _usingDemoCatalog = false;
+
+  /// True when the product list is the built-in demo catalog because Supabase
+  /// returned nothing (offline, or the catalog migration not applied yet).
+  bool get usingDemoCatalog => _usingDemoCatalog;
+
   /// Fetch products with optional category filtering
   Future<List<ProductModel>> getProducts({String? categoryId}) async {
     List<ProductModel> list = [];
@@ -736,7 +744,7 @@ class SupabaseService {
       try {
         var query = client
             .from('products')
-            .select('*, product_variants(*)')
+            .select('*, brands(name), product_variants(*)')
             .eq('is_active', true);
 
         if (categoryId != null) {
@@ -765,8 +773,9 @@ class SupabaseService {
       }
     }
 
-    // Always merge persistent stock overrides onto the returned products
-    list = await _applyStockOverridesToList(list);
+    // Stock values come straight from Supabase. The demo catalog above is only
+    // a fallback for when Supabase cannot be reached (offline / dev mode).
+    _usingDemoCatalog = list.isNotEmpty && list.first.id.startsWith('prod-');
 
     // Keep MockDataService in sync
     for (final p in list) {
@@ -1104,30 +1113,11 @@ class SupabaseService {
     String? deliveryInstructions,
   }) async {
     final orderNum = 'QB-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
-    final isUuid = RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$').hasMatch(userId);
-    final validUserId = isUuid ? userId : '00000000-0000-0000-0000-000000000000';
-
-    // Inventory pre-validation: verify all requested items have sufficient stock
-    final currentProducts = await getProducts();
-    for (final item in items) {
-      int available = 0;
-      for (final p in currentProducts) {
-        for (final v in p.variants) {
-          if (v.id == item.variant.id || (p.name.toLowerCase() == item.product.name.toLowerCase() && v.unit == item.variant.unit)) {
-            available = v.stockQuantity;
-            break;
-          }
-        }
-      }
-      if (available <= 0) {
-        throw Exception('${item.product.name} is out of stock');
-      }
-      if (available < item.quantity) {
-        throw Exception('Only $available units available for ${item.product.name}');
-      }
-    }
+    final validUserId = _isUuid(userId) ? userId : '00000000-0000-0000-0000-000000000000';
+    final otp = '${1000 + (DateTime.now().millisecond * 9) % 9000}';
 
     if (!_isInitialized) {
+      // Offline demo mode: there is no database, so no stock is reserved.
       final mockOrder = OrderModel(
         id: 'mock-order-${DateTime.now().millisecondsSinceEpoch}',
         orderNumber: orderNum,
@@ -1143,145 +1133,77 @@ class SupabaseService {
         paymentMethod: paymentMethod,
         paymentStatus: paymentMethod == 'cod' ? 'pending' : 'completed',
         status: OrderStatus.placed,
-        deliveryOtp: '${1000 + (DateTime.now().millisecond * 9) % 9000}',
+        deliveryOtp: otp,
         deliveryInstructions: deliveryInstructions,
       );
       _localOrders.insert(0, mockOrder);
       await _persistCustomOrders();
       _notifyOrdersChanged();
-
-      for (final item in items) {
-        await decrementProductStock(
-          item.product.id,
-          item.variant.id,
-          item.quantity,
-          productName: item.product.name,
-          variantUnit: item.variant.unit,
-        );
-      }
       return mockOrder;
     }
 
+    final encodedInstructions = _encodeItemsInInstructions(deliveryInstructions, items);
+    final currentAuthUser = client.auth.currentUser;
+    final effectiveUserId = (currentAuthUser != null && currentAuthUser.id.isNotEmpty)
+        ? currentAuthUser.id
+        : (_isUuid(userId) && userId != '00000000-0000-0000-0000-000000000000' ? userId : null);
+
+    // One database transaction creates the order, its lines and the stock
+    // reservations. If any item is short, nothing is saved.
+    final Map<String, dynamic> orderRes;
     try {
-      // 1. Get active store ID
-      String storeId = '11111111-1111-1111-1111-111111111111';
-      try {
-        final storesRes = await client.from('stores').select('id').limit(1);
-        if (storesRes.isNotEmpty) {
-          storeId = storesRes.first['id'] as String;
-        }
-      } catch (_) {}
-
-      final isAddrUuid = RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$').hasMatch(address.id);
-      final encodedInstructions = _encodeItemsInInstructions(deliveryInstructions, items);
-      final currentAuthUser = client.auth.currentUser;
-      final effectiveUserId = (currentAuthUser != null && currentAuthUser.id.isNotEmpty)
-          ? currentAuthUser.id
-          : (isUuid ? userId : (userId.isNotEmpty && userId != '00000000-0000-0000-0000-000000000000' ? userId : null));
-
-      // 2. Insert into orders table
-      final orderData = {
-        'order_number': orderNum,
-        if (effectiveUserId != null) 'user_id': effectiveUserId,
-        'store_id': storeId,
-        'address_id': isAddrUuid ? address.id : null,
-        'item_total': itemTotal,
-        'discount_amount': couponDiscount,
-        'delivery_fee': deliveryFee,
-        'taxes': packagingFee,
-        'grand_total': grandTotal,
-        'payment_method': paymentMethod,
-        'payment_status': paymentMethod == 'cod' ? 'pending' : 'captured',
-        'order_status': 'placed',
-        'delivery_otp': '${1000 + (DateTime.now().millisecond * 9) % 9000}',
-        'delivery_instructions': encodedInstructions,
-        'refund_status': 'none',
-      };
-
-      final orderRes = await client.from('orders').insert(orderData).select().single();
-      final newOrderId = orderRes['id'] as String;
-
-      // 3. Insert items into order_items table
-      for (final item in items) {
-        try {
-          await client.from('order_items').insert({
-            'order_id': newOrderId,
-            'variant_id': item.variant.id,
-            'product_name': item.product.name,
-            'variant_unit': item.variant.unit,
-            'unit_price': item.variant.sellingPrice,
-            'quantity': item.quantity,
-            'total_price': item.totalPrice,
-          });
-        } catch (itemErr) {
-          debugPrint('[SupabaseService] Error inserting order item: $itemErr');
-        }
-      }
-
-      // 4. Record initial status history
-      try {
-        await client.from('order_status_history').insert({
-          'order_id': newOrderId,
-          'status': 'placed',
-          'notes': 'Order placed by customer',
-          if (effectiveUserId != null) 'created_by': effectiveUserId,
-        });
-      } catch (_) {}
-
-      final createdOrder = OrderModel.fromJson(orderRes, items: items, address: address);
-      _localOrders.insert(0, createdOrder);
-      await _persistCustomOrders();
-      _notifyOrdersChanged();
-
-      for (final item in items) {
-        await decrementProductStock(
-          item.product.id,
-          item.variant.id,
-          item.quantity,
-          productName: item.product.name,
-          variantUnit: item.variant.unit,
-        );
-      }
-      return createdOrder;
-    } catch (e) {
-      if (e.toString().contains('out of stock') || e.toString().contains('Available:')) {
-        rethrow;
-      }
-      debugPrint('[SupabaseService] Error creating order, returning local order: $e');
-      final localOrder = OrderModel(
-        id: 'local-order-${DateTime.now().millisecondsSinceEpoch}',
-        orderNumber: orderNum,
-        userId: validUserId,
-        address: address,
-        items: items,
-        itemTotal: itemTotal,
-        discountAmount: couponDiscount,
-        deliveryFee: deliveryFee,
-        packagingFee: packagingFee,
-        tipAmount: tipAmount,
-        grandTotal: grandTotal,
-        paymentMethod: paymentMethod,
-        paymentStatus: paymentMethod == 'cod' ? 'pending' : 'captured',
-        status: OrderStatus.placed,
-        deliveryOtp: '${1000 + (DateTime.now().millisecond * 9) % 9000}',
-        deliveryInstructions: deliveryInstructions,
-        refundStatus: 'none',
-      );
-      _localOrders.insert(0, localOrder);
-      await _persistCustomOrders();
-      _notifyOrdersChanged();
-
-      for (final item in items) {
-        await decrementProductStock(
-          item.product.id,
-          item.variant.id,
-          item.quantity,
-          productName: item.product.name,
-          variantUnit: item.variant.unit,
-        );
-      }
-      return localOrder;
+      final res = await client.rpc('place_order', params: {
+        'p_order': {
+          'order_number': orderNum,
+          if (effectiveUserId != null) 'user_id': effectiveUserId,
+          'address_id': address.id,
+          'item_total': double.parse(itemTotal.toStringAsFixed(2)),
+          'discount_amount': couponDiscount,
+          'delivery_fee': deliveryFee,
+          'taxes': packagingFee,
+          'grand_total': grandTotal,
+          'payment_method': paymentMethod,
+          'payment_status': paymentMethod == 'cod' ? 'pending' : 'captured',
+          'delivery_otp': otp,
+          'delivery_instructions': encodedInstructions,
+        },
+        'p_items': items
+            .map((i) => {
+                  'variant_id': i.variant.id,
+                  if (i.variant.sku != null && i.variant.sku!.isNotEmpty) 'sku': i.variant.sku,
+                  'quantity': i.quantity,
+                })
+            .toList(),
+      });
+      orderRes = Map<String, dynamic>.from(res as Map);
+    } on PostgrestException catch (e) {
+      debugPrint('[SupabaseService] place_order refused: ${e.message} ${e.details}');
+      throw _inventoryError(e) ?? Exception('Could not place your order. Please try again.');
     }
+
+    final newOrderId = orderRes['id'] as String;
+    try {
+      await client.from('order_status_history').insert({
+        'order_id': newOrderId,
+        'status': 'placed',
+        'new_status': 'placed',
+        'notes': 'Order placed by customer',
+      });
+    } catch (_) {}
+
+    final createdOrder = OrderModel.fromJson(orderRes, items: items, address: address);
+    _localOrders.insert(0, createdOrder);
+    await _persistCustomOrders();
+    _notifyOrdersChanged();
+    notifyInventoryChanged();
+    return createdOrder;
+  }
+
+  /// Turns a refusal from the database stock engine into a readable error.
+  InventoryException? _inventoryError(PostgrestException e) {
+    if (!InventoryException.isInventoryCode(e.message)) return null;
+    final details = e.details;
+    return InventoryException.fromDatabase(e.message, details?.toString(), hint: e.hint);
   }
 
   // ==========================================
@@ -1792,16 +1714,15 @@ class SupabaseService {
 
   /// Get role for a specific user from 'user_roles' table
   Future<String> getUserRole(String userId) async {
-    if (!_isInitialized) return 'store_manager';
+    if (!_isInitialized) return 'customer';
     try {
-      final response = await client
-          .from('user_roles')
-          .select('role')
-          .eq('user_id', userId)
-          .maybeSingle();
-
-      if (response != null && response['role'] != null) {
-        return response['role'] as String;
+      final response = await client.from('user_roles').select('role').eq('user_id', userId);
+      final roles = (response as List<dynamic>).map((r) => (r as Map)['role'] as String).toSet();
+      // Every account also has the default 'customer' role; report the
+      // strongest staff role when there is one.
+      for (final role in const ['super_admin', 'store_manager', 'inventory_manager', 'delivery_manager',
+                                'order_picker', 'customer_support', 'delivery_partner']) {
+        if (roles.contains(role)) return role;
       }
       return 'customer';
     } catch (e) {
@@ -1810,23 +1731,15 @@ class SupabaseService {
     }
   }
 
-  /// Sign in staff using Email & Password and verify Store Manager / Admin permission
   Future<Map<String, dynamic>> signInStaff({
     required String email,
     required String password,
   }) async {
-    // 1. Support demo manager shortcut for quick developer testing
-    if (email.trim().toLowerCase() == 'manager@quickbasket.com' && password == 'admin123') {
-      return {
-        'id': '00000000-0000-0000-0000-000000000001',
-        'email': 'manager@quickbasket.com',
-        'role': 'store_manager',
-        'name': 'Nizampet Store Manager',
-      };
-    }
-
+    // Staff accounts are real Supabase Auth users with a staff role in
+    // user_roles (granted with grant_staff_role() from the SQL editor).
+    // No credentials are stored in the app.
     if (!_isInitialized) {
-      throw Exception('Supabase is offline. Use demo manager: manager@quickbasket.com / admin123');
+      throw Exception('Cannot reach Supabase. Staff sign-in needs a connection.');
     }
 
     try {
@@ -1850,7 +1763,7 @@ class SupabaseService {
         'id': user.id,
         'email': user.email ?? email,
         'role': role,
-        'name': user.userMetadata?['name'] ?? 'Store Manager',
+        'name': user.userMetadata?['name'] ?? user.userMetadata?['full_name'] ?? 'Store Manager',
       };
     } catch (e) {
       rethrow;
@@ -1952,8 +1865,26 @@ class SupabaseService {
 
     final isCancelled = newStatus == OrderStatus.cancelled;
     final effectiveCancelledAt = isCancelled ? (cancelledAt ?? DateTime.now()) : null;
+    lastOrderStatusError = null;
 
-    // 1. Persist status to cross-tab shared storage FIRST so any immediate reads see the new status
+    // 0. Write to the database first. Stock moves with the status there; if
+    //    the stock engine refuses (e.g. undoing a cancel after the stock was
+    //    sold), the order is left exactly as it was.
+    if (_isInitialized) {
+      final accepted = await _writeOrderStatusToDb(
+        cleanId,
+        newStatus,
+        isCancelled: isCancelled,
+        cancellationReason: cancellationReason,
+        cancelledBy: cancelledBy,
+        cancelledAt: effectiveCancelledAt,
+        refundStatus: refundStatus,
+        paymentStatus: paymentStatus,
+      );
+      if (!accepted) return false;
+    }
+
+    // 1. Persist status to cross-tab shared storage so any immediate reads see the new status
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
@@ -2056,44 +1987,66 @@ class SupabaseService {
 
     // 2. Update local memory and notify listeners
     _notifyOrdersChanged();
+    return true;
+  }
 
-    if (!_isInitialized) return true;
+  /// Why the last updateOrderStatus() returned false (shown to staff).
+  String? lastOrderStatusError;
+
+  Future<bool> _writeOrderStatusToDb(
+    String cleanId,
+    OrderStatus newStatus, {
+    required bool isCancelled,
+    String? cancellationReason,
+    String? cancelledBy,
+    DateTime? cancelledAt,
+    String? refundStatus,
+    String? paymentStatus,
+  }) async {
+    final updateData = <String, dynamic>{
+      'order_status': newStatus.value,
+    };
+    if (isCancelled) {
+      if (cancelledBy != null) updateData['cancelled_by'] = cancelledBy;
+      if (cancellationReason != null) updateData['cancellation_reason'] = cancellationReason;
+      updateData['cancelled_at'] = (cancelledAt ?? DateTime.now()).toIso8601String();
+    }
+    if (paymentStatus != null) updateData['payment_status'] = paymentStatus;
+    if (refundStatus != null) updateData['refund_status'] = refundStatus;
 
     try {
-      final updateData = <String, dynamic>{
-        'order_status': newStatus.value,
-      };
-      if (isCancelled) {
-        if (cancelledBy != null) updateData['cancelled_by'] = cancelledBy;
-        if (cancellationReason != null) updateData['cancellation_reason'] = cancellationReason;
-        updateData['cancelled_at'] = (effectiveCancelledAt ?? DateTime.now()).toIso8601String();
-        if (refundStatus != null) updateData['refund_status'] = refundStatus;
-        if (paymentStatus != null) updateData['payment_status'] = paymentStatus;
-      } else {
-        if (paymentStatus != null) updateData['payment_status'] = paymentStatus;
-        if (refundStatus != null) updateData['refund_status'] = refundStatus;
-      }
-
       if (_isUuid(cleanId)) {
         await client.from('orders').update(updateData).eq('id', cleanId);
       } else {
         await client.from('orders').update(updateData).or('order_number.eq.$cleanId,order_number.eq.#$cleanId');
       }
-
-      // Record status history in Supabase - never delete!
-      try {
-        await client.from('order_status_history').insert({
-          'order_id': cleanId,
-          'status': newStatus.value,
-          'notes': cancellationReason ?? 'Status changed to ${newStatus.displayName}',
-        });
-      } catch (_) {}
-
+    } on PostgrestException catch (e) {
+      final inv = _inventoryError(e);
+      if (inv != null) {
+        lastOrderStatusError = inv.message;
+        debugPrint('[SupabaseService] Status change refused by stock engine: ${inv.message}');
+        return false;
+      }
+      debugPrint('[SupabaseService] Error updating order status in DB: $e');
       return true;
     } catch (e) {
       debugPrint('[SupabaseService] Error updating order status in DB: $e');
       return true;
     }
+
+    // Record status history in Supabase - never delete!
+    try {
+      await client.from('order_status_history').insert({
+        'order_id': cleanId,
+        'status': newStatus.value,
+        'notes': cancellationReason ?? 'Status changed to ${newStatus.displayName}',
+      });
+    } catch (_) {}
+    if (isCancelled || newStatus == OrderStatus.placed || newStatus == OrderStatus.outForDelivery ||
+        newStatus == OrderStatus.delivered || paymentStatus == 'failed') {
+      notifyInventoryChanged();
+    }
+    return true;
   }
 
   /// Get the latest order status across browser tabs (via shared storage) and DB
@@ -2162,259 +2115,131 @@ class SupabaseService {
     return null;
   }
 
-  static const String _stockStorageKey = 'qb_stock_overrides';
-  static const String _stockUpdatedStorageKey = 'qb_stock_last_updated';
-  int _lastStockTimestamp = 0;
+  // ==========================================
+  // INVENTORY (database-enforced; see
+  // supabase/migrations/20261127000000_database_enforced_inventory.sql)
+  // ==========================================
 
-  /// Check if stock overrides were modified across browser tabs or windows
-  Future<bool> checkStockOverridesChanged() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      final ts = prefs.getInt(_stockUpdatedStorageKey) ?? 0;
-      if (ts > _lastStockTimestamp) {
-        _lastStockTimestamp = ts;
-        notifyInventoryChanged();
-        return true;
-      }
-    } catch (_) {}
-    return false;
-  }
+  RealtimeChannel? _inventoryChannel;
 
-  Future<Map<String, int>> _loadStockOverrides() async {
+  /// Every open screen refreshes when stock changes anywhere: another
+  /// customer's order, a rider pickup, or an admin adjustment.
+  void _subscribeInventoryRealtime() {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      final raw = prefs.getString(_stockStorageKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw) as Map;
-        return decoded.map((k, v) => MapEntry(k.toString(), (v as num).toInt()));
-      }
+      _inventoryChannel?.unsubscribe();
+      _inventoryChannel = client
+          .channel('qb-inventory')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'product_variants',
+            callback: (_) => notifyInventoryChanged(),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'products',
+            callback: (_) => notifyInventoryChanged(),
+          )
+          .subscribe();
     } catch (e) {
-      debugPrint('[SupabaseService] Error loading stock overrides: $e');
-    }
-    return {};
-  }
-
-  Future<void> _saveStockOverride(String key, int newStock) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.reload();
-      final raw = prefs.getString(_stockStorageKey);
-      Map<String, dynamic> overrides = {};
-      if (raw != null && raw.isNotEmpty) {
-        try {
-          overrides = Map<String, dynamic>.from(jsonDecode(raw) as Map);
-        } catch (_) {}
-      }
-      overrides[key] = newStock;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      _lastStockTimestamp = now;
-      await prefs.setString(_stockStorageKey, jsonEncode(overrides));
-      await prefs.setInt(_stockUpdatedStorageKey, now);
-    } catch (e) {
-      debugPrint('[SupabaseService] Error saving stock override: $e');
+      debugPrint('[SupabaseService] Inventory realtime unavailable: $e');
     }
   }
 
-  Future<List<ProductModel>> _applyStockOverridesToList(List<ProductModel> products) async {
-    final overrides = await _loadStockOverrides();
-    if (overrides.isEmpty) return products;
-
-    return products.map((prod) {
-      bool changed = false;
-      final updatedVariants = prod.variants.map((v) {
-        int? val = overrides[v.id] ??
-            overrides[v.id.toLowerCase()] ??
-            overrides['${prod.id}_${v.id}'] ??
-            overrides['${prod.id.toLowerCase()}_${v.id.toLowerCase()}'] ??
-            overrides['${prod.id}_${v.unit}'] ??
-            overrides['${prod.id.toLowerCase()}_${v.unit.toLowerCase()}'] ??
-            overrides['${prod.name.toLowerCase()}_${v.unit.toLowerCase()}'] ??
-            (prod.variants.length == 1 ? overrides[prod.id] ?? overrides[prod.name.toLowerCase()] : null);
-        if (val != null) {
-          changed = true;
-          return v.copyWith(stockQuantity: val);
-        }
-        return v;
-      }).toList();
-      return changed ? prod.copyWith(variants: updatedVariants) : prod;
-    }).toList();
-  }
-
-  /// Update stock for a product variant
-  Future<bool> updateProductStock(
-    String productId,
-    String variantId,
-    int newStock, {
-    String? productName,
-    String? variantUnit,
+  /// Change physical stock through the database (staff only).
+  ///
+  /// [type]: received | returned | damaged | correction.
+  /// [quantity]: packs of [variantId] for per-pack products; base units
+  /// (g / ml / pc) of the pool for shared products ([productId]); packs of the
+  /// order line for a return of [orderItemId].
+  Future<Map<String, dynamic>> adjustStock({
+    required String type,
+    required int quantity,
+    String? variantId,
+    String? productId,
+    String? note,
+    String? orderItemId,
   }) async {
+    if (!_isInitialized) {
+      throw const InventoryException('OFFLINE', 'Stock can only be changed while connected to Supabase.');
+    }
     try {
-      if (productName == null || variantUnit == null) {
-        for (final p in MockDataService.products) {
-          for (final v in p.variants) {
-            if (v.id == variantId || (p.id == productId && (variantUnit == null || v.unit == variantUnit))) {
-              productName ??= p.name;
-              variantUnit ??= v.unit;
-              break;
-            }
-          }
-          if (productName != null) break;
-        }
-      }
-
-      await _saveStockOverride(variantId, newStock);
-      await _saveStockOverride(variantId.toLowerCase(), newStock);
-      if (productName != null && variantUnit != null) {
-        await _saveStockOverride('${productName.toLowerCase()}_${variantUnit.toLowerCase()}', newStock);
-        await _saveStockOverride('${productId}_$variantUnit', newStock);
-        await _saveStockOverride('${productId.toLowerCase()}_${variantUnit.toLowerCase()}', newStock);
-      }
-      if (productId.isNotEmpty) {
-        await _saveStockOverride('${productId}_$variantId', newStock);
-        await _saveStockOverride('${productId.toLowerCase()}_${variantId.toLowerCase()}', newStock);
-      }
-
-      for (int i = 0; i < MockDataService.products.length; i++) {
-        final prod = MockDataService.products[i];
-        final idMatches = prod.id == productId || prod.id.toLowerCase() == productId.toLowerCase();
-        final nameMatches = productName != null && prod.name.toLowerCase() == productName.toLowerCase();
-        final hasVariant = prod.variants.any((v) => v.id == variantId);
-
-        if (idMatches || nameMatches || hasVariant) {
-          final updatedVariants = prod.variants.map((v) {
-            final varMatches = v.id == variantId ||
-                v.id.toLowerCase() == variantId.toLowerCase() ||
-                (variantUnit != null && v.unit.toLowerCase() == variantUnit.toLowerCase()) ||
-                (prod.variants.length == 1);
-            if (varMatches) {
-              return v.copyWith(stockQuantity: newStock);
-            }
-            return v;
-          }).toList();
-          MockDataService.products[i] = prod.copyWith(variants: updatedVariants);
-        }
-      }
-
-      if (_isInitialized) {
-        try {
-          await client.from('product_variants').update({
-            'stock_quantity': newStock,
-          }).eq('id', variantId);
-        } catch (dbErr) {
-          debugPrint('[SupabaseService] Remote product variant update fallback: $dbErr');
-        }
-      }
-
+      final res = await client.rpc('adjust_stock', params: {
+        'p_type': type,
+        'p_quantity': quantity,
+        'p_variant_id': variantId,
+        'p_product_id': productId,
+        'p_note': note,
+        'p_order_item_id': orderItemId,
+      });
       notifyInventoryChanged();
-      return true;
-    } catch (e) {
-      debugPrint('[SupabaseService] Error updating stock: $e');
-      return false;
+      return Map<String, dynamic>.from(res as Map);
+    } on PostgrestException catch (e) {
+      throw _inventoryError(e) ?? InventoryException('ERROR', e.message);
     }
   }
 
-  /// Decrement product variant stock atomically
-  Future<void> decrementProductStock(
-    String productId,
-    String variantId,
-    int qty, {
-    String? productName,
-    String? variantUnit,
+  /// Stock history for one variant (per-pack products) or one product's
+  /// shared pool, newest first. Staff only (RLS).
+  Future<List<InventoryMovement>> getInventoryMovements({
+    String? variantId,
+    String? productId,
+    int limit = 20,
   }) async {
-    final products = await getProducts();
-    int currentStock = 0;
-    String matchedProdId = productId;
-    String matchedVarId = variantId;
-    String? matchedName = productName;
-    String? matchedUnit = variantUnit;
-
-    for (final p in products) {
-      final nameMatches = matchedName != null && p.name.toLowerCase() == matchedName.toLowerCase();
-      final idMatches = p.id == productId;
-      if (nameMatches || idMatches) {
-        for (final v in p.variants) {
-          final unitMatches = matchedUnit != null && v.unit.toLowerCase() == matchedUnit.toLowerCase();
-          final varIdMatches = v.id == variantId;
-          if (varIdMatches || unitMatches || p.variants.length == 1) {
-            currentStock = v.stockQuantity;
-            matchedProdId = p.id;
-            matchedVarId = v.id;
-            matchedName = p.name;
-            matchedUnit = v.unit;
-            break;
-          }
-        }
-      }
-      if (currentStock > 0) break;
+    if (!_isInitialized || (variantId == null && productId == null)) return [];
+    try {
+      var query = client.from('inventory_movements').select('*, orders(order_number)');
+      query = variantId != null ? query.eq('variant_id', variantId) : query.eq('product_id', productId!);
+      final res = await query.order('created_at', ascending: false).limit(limit);
+      return (res as List<dynamic>)
+          .map((j) => InventoryMovement.fromJson(Map<String, dynamic>.from(j as Map)))
+          .toList();
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading stock history: $e');
+      return [];
     }
-
-    if (currentStock == 0) {
-      for (final p in products) {
-        for (final v in p.variants) {
-          if (v.id == variantId) {
-            currentStock = v.stockQuantity;
-            matchedProdId = p.id;
-            matchedVarId = v.id;
-            matchedName = p.name;
-            matchedUnit = v.unit;
-            break;
-          }
-        }
-        if (currentStock > 0) break;
-      }
-    }
-
-    final newStock = (currentStock - qty).clamp(0, 99999);
-    await updateProductStock(
-      matchedProdId,
-      matchedVarId,
-      newStock,
-      productName: matchedName,
-      variantUnit: matchedUnit,
-    );
   }
 
-  /// Restore product stock when an order is cancelled
-  Future<void> restoreOrderStock(OrderModel order) async {
-    final products = await getProducts();
-    for (final item in order.items) {
-      int currentStock = 0;
-      String matchedProdId = item.product.id;
-      String matchedVarId = item.variant.id;
-      String matchedName = item.product.name;
-      String matchedUnit = item.variant.unit;
-
-      for (final p in products) {
-        final nameMatches = p.name.toLowerCase() == item.product.name.toLowerCase();
-        final idMatches = p.id == item.product.id;
-        if (nameMatches || idMatches) {
-          for (final v in p.variants) {
-            final unitMatches = v.unit.toLowerCase() == item.variant.unit.toLowerCase();
-            final varIdMatches = v.id == item.variant.id;
-            if (varIdMatches || unitMatches || p.variants.length == 1) {
-              currentStock = v.stockQuantity;
-              matchedProdId = p.id;
-              matchedVarId = v.id;
-              matchedName = p.name;
-              matchedUnit = v.unit;
-              break;
-            }
-          }
+  /// For "returned to shelf": the picked-up line of [orderNumber] for this
+  /// product that still has items to return (after a cancel post-pickup or a
+  /// customer return). Returns null when there is nothing returnable.
+  Future<({String itemId, int returnable, String unit})?> findReturnableOrderItem({
+    required String orderNumber,
+    required String productId,
+    String? variantId,
+  }) async {
+    if (!_isInitialized) return null;
+    final number = orderNumber.replaceAll('#', '').trim().toUpperCase();
+    try {
+      final res = await client
+          .from('order_items')
+          .select('id, variant_id, product_id, variant_unit, quantity, returned_quantity, orders!inner(order_number)')
+          .eq('orders.order_number', number)
+          .eq('stock_status', 'fulfilled');
+      for (final raw in res as List<dynamic>) {
+        final r = Map<String, dynamic>.from(raw as Map);
+        final matches = variantId != null ? r['variant_id'] == variantId : r['product_id'] == productId;
+        final left = (r['quantity'] as num).toInt() - ((r['returned_quantity'] as num?)?.toInt() ?? 0);
+        if (matches && left > 0) {
+          return (itemId: r['id'] as String, returnable: left, unit: r['variant_unit'] as String? ?? 'pack');
         }
-        if (currentStock > 0) break;
       }
-
-      final newStock = currentStock + item.quantity;
-      await updateProductStock(
-        matchedProdId,
-        matchedVarId,
-        newStock,
-        productName: matchedName,
-        variantUnit: matchedUnit,
-      );
+    } catch (e) {
+      debugPrint('[SupabaseService] Error finding returnable item: $e');
     }
+    return null;
+  }
+
+  /// Change a variant's low-stock threshold (staff only).
+  Future<void> setReorderLevel({String? variantId, String? productId, required int level}) async {
+    if (!_isInitialized) return;
+    if (variantId != null) {
+      await client.from('product_variants').update({'reorder_level': level}).eq('id', variantId);
+    } else if (productId != null) {
+      await client.from('products').update({'shared_reorder_level': level}).eq('id', productId);
+    }
+    notifyInventoryChanged();
   }
 
   /// Cancel an order within cancellation window and auto-restore stock
@@ -2443,11 +2268,14 @@ class SupabaseService {
       refundStatus: refundStatus,
       paymentStatus: paymentStatus,
     );
-    await restoreOrderStock(order);
+    // Stock is released by the database when the status changes.
     return true;
   }
 
-  /// Create a new product and add it to inventory (PRD Section 6)
+  /// Create a new product and add it to inventory (PRD Section 6).
+  ///
+  /// With Supabase: inserts the product and its variant (staff only), then
+  /// records the opening stock through adjust_stock so it appears in history.
   Future<ProductModel?> createProduct({
     required String name,
     required String brand,
@@ -2458,64 +2286,154 @@ class SupabaseService {
     required double sellingPrice,
     required String unit,
     required int stockQuantity,
+    String? sku,
   }) async {
-    final prodId = 'prod-${DateTime.now().millisecondsSinceEpoch}';
-    final varId = 'var-${DateTime.now().millisecondsSinceEpoch}';
+    final effectiveImage = imageUrl.isEmpty ? 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=500' : imageUrl;
+    final (packSize, baseUnit) = StockUnits.parse(unit);
 
-    final variant = ProductVariant(
-      id: varId,
-      productId: prodId,
-      unit: unit,
-      mrp: mrp,
-      sellingPrice: sellingPrice,
-      stockQuantity: stockQuantity,
-    );
-
-    final newProduct = ProductModel(
-      id: prodId,
-      name: name,
-      brand: brand,
-      categoryId: categoryId,
-      description: description,
-      imageUrl: imageUrl.isEmpty
-          ? 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=500'
-          : imageUrl,
-      variants: [variant],
-      isFeatured: true,
-      rating: 5.0,
-      reviewCount: 1,
-    );
-
-    // Prepend to in-memory list
-    MockDataService.products.insert(0, newProduct);
-
-    if (!_isInitialized) return newProduct;
-
-    try {
-      await client.from('products').insert({
-        'id': prodId,
-        'name': name,
-        'brand': brand,
-        'category_id': categoryId,
-        'description': description,
-        'image_url': newProduct.imageUrl,
-      });
-
-      await client.from('product_variants').insert({
-        'id': varId,
-        'product_id': prodId,
-        'unit': unit,
-        'mrp': mrp,
-        'selling_price': sellingPrice,
-        'stock_quantity': stockQuantity,
-      });
-
-      return newProduct;
-    } catch (e) {
-      debugPrint('[SupabaseService] Error inserting product in DB: $e');
+    if (!_isInitialized) {
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final newProduct = ProductModel(
+        id: 'prod-$stamp',
+        name: name,
+        brand: brand,
+        categoryId: categoryId,
+        description: description,
+        imageUrl: effectiveImage,
+        variants: [
+          ProductVariant(
+            id: 'var-$stamp',
+            productId: 'prod-$stamp',
+            unit: unit,
+            mrp: mrp,
+            sellingPrice: sellingPrice,
+            stockQuantity: stockQuantity,
+            sku: sku,
+            packSize: packSize,
+            baseUnit: baseUnit,
+          ),
+        ],
+        isFeatured: true,
+        rating: 5.0,
+        reviewCount: 1,
+      );
+      MockDataService.products.insert(0, newProduct);
       return newProduct;
     }
+
+    final brandId = await _ensureBrand(brand);
+    final slug = '${_slugify(name)}-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
+    final prod = await client
+        .from('products')
+        .insert({
+          'name': name,
+          'slug': slug,
+          'brand_id': brandId,
+          'category_id': categoryId,
+          'description': description,
+          'image_url': effectiveImage,
+          'is_featured': true,
+          'rating': 5.0,
+          'review_count': 0,
+        })
+        .select()
+        .single();
+    final variant = await client
+        .from('product_variants')
+        .insert({
+          'product_id': prod['id'],
+          'unit': unit,
+          'mrp': mrp,
+          'selling_price': sellingPrice,
+          'pack_size': packSize,
+          'base_unit': baseUnit,
+          if (sku != null && sku.isNotEmpty) 'sku': sku,
+        })
+        .select()
+        .single();
+    if (stockQuantity > 0) {
+      await adjustStock(
+        type: 'received',
+        quantity: stockQuantity,
+        variantId: variant['id'] as String,
+        note: 'Opening stock for new product',
+      );
+    }
+    final fresh = await getProducts();
+    return fresh.firstWhere((p) => p.id == prod['id'], orElse: () => ProductModel.fromJson({
+          ...Map<String, dynamic>.from(prod),
+          'brand': brand,
+          'variants': [variant],
+        }));
   }
+
+  /// Save edits from the admin product form to Supabase. Shelf stock changes
+  /// go through adjust_stock as a count correction, so they are in history.
+  Future<void> updateProductDetails({
+    required ProductModel product,
+    required String name,
+    required String brand,
+    required String categoryId,
+    required String description,
+    required String imageUrl,
+    required String unit,
+    required double mrp,
+    required double sellingPrice,
+    String? sku,
+    int? shelfStock,
+  }) async {
+    if (!_isInitialized || !_isUuid(product.id)) return;
+    final brandId = await _ensureBrand(brand);
+    await client.from('products').update({
+      'name': name,
+      'brand_id': brandId,
+      'category_id': categoryId,
+      'description': description,
+      if (imageUrl.isNotEmpty) 'image_url': imageUrl,
+      'updated_at': DateTime.now().toIso8601String(),
+    }).eq('id', product.id);
+
+    if (product.variants.isEmpty) return;
+    final v = product.variants.first;
+    await client.from('product_variants').update({
+      'unit': unit,
+      'mrp': mrp,
+      'selling_price': sellingPrice,
+      'sku': (sku == null || sku.isEmpty) ? v.sku : sku,
+      'updated_at': DateTime.now().toIso8601String(),
+    }).eq('id', v.id);
+
+    if (shelfStock != null && !product.isSharedStock && shelfStock != v.shelfQuantity) {
+      await adjustStock(
+        type: 'correction',
+        quantity: shelfStock,
+        variantId: v.id,
+        note: 'Updated from the product form',
+      );
+    }
+    notifyInventoryChanged();
+  }
+
+  Future<String?> _ensureBrand(String brand) async {
+    final name = brand.trim().isEmpty ? 'Quick Basket' : brand.trim();
+    final slug = _slugify(name);
+    try {
+      final existing = await client.from('brands').select('id').eq('slug', slug).maybeSingle();
+      if (existing != null) return existing['id'] as String;
+      final created = await client.from('brands').insert({'name': name, 'slug': slug}).select('id').single();
+      return created['id'] as String;
+    } catch (e) {
+      debugPrint('[SupabaseService] Brand lookup failed: $e');
+      return null;
+    }
+  }
+
+  String _slugify(String s) => s
+      .toLowerCase()
+      .replaceAll('&', 'and')
+      .replaceAll("'", '')
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-|-$'), '');
 
   // ==========================================
   // DELIVERY PARTNER (RIDER) METHODS
