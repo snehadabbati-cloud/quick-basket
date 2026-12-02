@@ -49,6 +49,8 @@ class _RiderLoginScreenState extends State<RiderLoginScreen> {
   @override
   void initState() {
     super.initState();
+    _error = RiderSession().signedOutReason;
+    RiderSession().signedOutReason = null;
     if (widget.autoRestore) {
       _tryRestore();
     } else {

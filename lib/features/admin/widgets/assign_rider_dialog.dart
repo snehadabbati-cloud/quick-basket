@@ -50,6 +50,9 @@ class _AssignRiderDialogState extends State<AssignRiderDialog> {
   Timer? _refresh;
   String? _lastSig;
 
+  /// The order's current rider, left out of the list when reassigning.
+  String? _hiddenCurrentRider;
+
   @override
   void initState() {
     super.initState();
@@ -83,6 +86,8 @@ class _AssignRiderDialogState extends State<AssignRiderDialog> {
     final currentRiderId = widget.order?.riderId;
 
     // Sort so available online riders appear at the top for instant assignment
+    final current = riders.where((r) => r.id == currentRiderId).toList();
+    _hiddenCurrentRider = current.isEmpty ? null : current.first.name;
     final sortedRiders = riders.where((r) => r.id != currentRiderId).toList()
       ..sort((a, b) {
         if (a.isAvailableForAssignment && !b.isAvailableForAssignment) return -1;
@@ -325,7 +330,20 @@ class _AssignRiderDialogState extends State<AssignRiderDialog> {
 
                     Expanded(
                       child: _riders.isEmpty
-                          ? const Center(child: Text('No delivery partners registered yet.'))
+                          ? Center(
+                              key: const ValueKey('no_other_riders'),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 16),
+                                child: Text(
+                                  _hiddenCurrentRider != null
+                                      ? '${_hiddenCurrentRider!} is the only registered delivery partner, so there is no one '
+                                          'else to reassign to. Register another partner under Delivery Partners, or ask '
+                                          '${_hiddenCurrentRider!} to continue the delivery.'
+                                      : 'No delivery partners registered yet. Add one under Delivery Partners.',
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                            )
                           : ListView.separated(
                               shrinkWrap: true,
                               itemCount: _riders.length,

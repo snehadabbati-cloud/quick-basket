@@ -64,7 +64,37 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     // 1. Subscribe to reactive order events (instant local updates)
     SupabaseService().ordersNotifier.addListener(_onOrdersNotifierChanged);
     // 2. Fallback polling for remote database syncing (1s for instant cross-tab order state)
-    _pollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) => _fetchOrders(silent: true));
+    _pollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
+      if (_staffLoginReplaced()) return;
+      _fetchOrders(silent: true);
+    });
+  }
+
+  /// The admin and rider apps share one Supabase login per browser tab. If
+  /// another account signs in here (e.g. a rider in the Delivery Partner app),
+  /// every database call would run as that account, so the admin session ends.
+  bool _ended = false;
+  bool _staffLoginReplaced() {
+    final svc = SupabaseService();
+    final staffId = widget.managerData['id'];
+    if (_ended || !svc.isInitialized || staffId == null) return _ended;
+    if (svc.currentUser?.id == staffId) return false;
+    _ended = true;
+    _pollingTimer?.cancel();
+    if (mounted) {
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(
+          builder: (_) => const AdminLoginScreen(
+            notice: 'You were signed out of the admin panel because another account (for example a delivery '
+                'partner) signed in in this browser tab. Sign in again. Tip: keep the Delivery Partner app in '
+                'its own tab or an Incognito window.',
+          ),
+        ),
+        (r) => false,
+      );
+    }
+    return true;
   }
 
   @override

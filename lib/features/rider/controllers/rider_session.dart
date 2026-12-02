@@ -112,6 +112,12 @@ class RiderSession extends ChangeNotifier {
 
   RiderOtpRequest? _pendingLogin;
 
+  /// The Supabase login this rider session runs as (online only).
+  String? _authUserId;
+
+  /// Why the rider was signed out automatically; shown once on the login screen.
+  String? signedOutReason;
+
   Timer? _poll;
   int _syncUsers = 0;
   bool _refreshing = false;
@@ -221,6 +227,8 @@ class RiderSession extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(sessionKey, rider.id);
     _pendingLogin = null;
+    _authUserId = _svc.isInitialized ? _svc.currentUser?.id : null;
+    signedOutReason = null;
     _rider = rider;
     await refresh(force: true);
     return _rider!;
@@ -242,6 +250,7 @@ class RiderSession extends ChangeNotifier {
       try {
         final linked = await _svc.linkRiderAccount();
         if (linked.id != savedId) await prefs.setString(sessionKey, linked.id);
+        _authUserId = _svc.currentUser?.id;
         _rider = linked;
         await refresh(force: true);
         return true;
@@ -283,10 +292,36 @@ class RiderSession extends ChangeNotifier {
       await _svc.signOut();
     } catch (_) {}
     _rider = null;
+    _authUserId = null;
     _orders = const [];
     _signature = '';
     notifyListeners();
     return null;
+  }
+
+  /// Online, every rider action runs as the signed-in Supabase user. The admin
+  /// panel and the rider app share that login within a browser tab, so if the
+  /// store manager (or anyone else) signs in, or the login expires, the database
+  /// no longer sees this rider. End the rider session instead of failing every
+  /// action (e.g. "Sign in as the delivery partner for this order").
+  bool get loginReplaced =>
+      _svc.isInitialized && _rider != null && _authUserId != null && _svc.currentUser?.id != _authUserId;
+
+  Future<bool> _endIfLoginReplaced() async {
+    if (!loginReplaced) return false;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(sessionKey);
+    // Not signOut(): the current login belongs to someone else (e.g. the admin).
+    signedOutReason = _svc.currentUser == null
+        ? 'Your login expired. Please log in again.'
+        : 'You were logged out because another account (for example the store admin) signed in in this '
+            'browser tab. Log in again. Tip: keep the admin panel in its own tab or an Incognito window.';
+    _rider = null;
+    _authUserId = null;
+    _orders = const [];
+    _signature = '';
+    notifyListeners();
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -320,6 +355,7 @@ class RiderSession extends ChangeNotifier {
   Future<void> refresh({bool force = false}) async {
     final current = _rider;
     if (current == null || (_refreshing && !force)) return;
+    if (await _endIfLoginReplaced()) return;
     _refreshing = true;
     try {
       final riders = await _svc.getDeliveryPartners();

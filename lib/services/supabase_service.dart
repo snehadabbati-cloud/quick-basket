@@ -103,6 +103,19 @@ class SupabaseService {
     return Supabase.instance.client;
   }
 
+  /// On the web the customer app, admin panel and rider app share one origin,
+  /// so by default they would also share one saved login: signing in to the
+  /// admin panel in one tab would turn the rider tab into the admin after a
+  /// reload. Each app opened directly (/#/admin, /#/rider) keeps its own login.
+  static String _sessionStorageKey() {
+    final base = 'sb-${Uri.parse(SupabaseConfig.supabaseUrl).host.split('.').first}-auth-token';
+    if (!kIsWeb) return base;
+    final entry = '${Uri.base.path}#${Uri.base.fragment}'.toLowerCase();
+    if (entry.contains('/rider')) return '$base-rider';
+    if (entry.contains('/admin') || entry.contains('/store')) return '$base-admin';
+    return base;
+  }
+
   /// Initialize Supabase client
   Future<void> initialize() async {
     if (_localOrders.isEmpty) {
@@ -119,6 +132,9 @@ class SupabaseService {
         url: SupabaseConfig.supabaseUrl,
         // ignore: deprecated_member_use
         anonKey: SupabaseConfig.supabaseAnonKey,
+        authOptions: FlutterAuthClientOptions(
+          localStorage: SharedPreferencesLocalStorage(persistSessionKey: _sessionStorageKey()),
+        ),
       );
       _isInitialized = true;
       debugPrint('[SupabaseService] Supabase successfully connected: ${SupabaseConfig.supabaseUrl}');
@@ -1373,6 +1389,49 @@ class SupabaseService {
     );
   }
 
+  /// Merges database orders into the browser's local order list.
+  ///
+  /// The database is the source of truth for every order it holds: its status,
+  /// delivery stage and rider replace the local copy, and any status this
+  /// browser saved earlier for that order is dropped. (Previously the saved
+  /// status won, so a delivery completed in another browser or Incognito
+  /// window — which has its own storage — never showed up here.) Saved
+  /// overrides still apply to browser-only orders (offline/demo mode).
+  List<OrderModel> _mergeDatabaseOrders(List<OrderModel> dbOrders, SharedPreferences? prefs) {
+    bool same(OrderModel a, OrderModel b) =>
+        a.id == b.id || a.orderNumber.replaceAll('#', '').trim() == b.orderNumber.replaceAll('#', '').trim();
+
+    final writing = _orderWritesInFlight > 0;
+    final merged = <OrderModel>[];
+    for (final local in _localOrders) {
+      if (dbOrders.any((o) => same(o, local))) continue;
+      merged.add(prefs != null ? _syncOrderWithLatestStatus(local, prefs) : local);
+    }
+    for (final o in dbOrders) {
+      final i = _localOrders.indexWhere((l) => same(o, l));
+      final local = i == -1 ? null : _localOrders[i];
+      // Keep the local item list only when the database row came without items.
+      final fresh = local != null && o.items.isEmpty && local.items.isNotEmpty ? o.copyWith(items: local.items) : o;
+      if (i != -1 && !writing) {
+        _localOrders[i] = fresh;
+        if (prefs != null) _forgetSavedOrderState(prefs, fresh);
+      }
+      merged.add(fresh);
+    }
+    merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return merged;
+  }
+
+  void _forgetSavedOrderState(SharedPreferences prefs, OrderModel o) {
+    final clean = o.orderNumber.replaceAll('#', '').trim();
+    for (final prefix in const ['qb_status_', 'qb_cancel_reason_', 'qb_cancelled_by_', 'qb_cancelled_at_',
+        'qb_refund_status_', 'qb_payment_status_']) {
+      for (final k in {o.id, o.orderNumber, clean, '#$clean'}) {
+        if (prefs.containsKey('$prefix$k')) prefs.remove('$prefix$k');
+      }
+    }
+  }
+
   Future<List<OrderModel>> getUserOrders(String userId) async {
     if (_localOrders.isEmpty) {
       _seedSampleOrder(userId);
@@ -1421,33 +1480,7 @@ class SupabaseService {
         return OrderModel.fromJson(mapCopy, items: items);
       }).toList();
 
-      // Merge remote DB orders with any local orders
-      final merged = <OrderModel>[..._localOrders];
-      for (final o in dbOrders) {
-        final cleanDbNum = o.orderNumber.replaceAll('#', '').trim();
-        final idx = merged.indexWhere((m) {
-          final cleanMNum = m.orderNumber.replaceAll('#', '').trim();
-          return m.id == o.id || m.orderNumber == o.orderNumber || cleanMNum == cleanDbNum;
-        });
-
-        if (idx == -1) {
-          merged.add(o);
-        } else {
-          merged[idx] = merged[idx].copyWith(
-            status: o.status,
-            items: merged[idx].items.isEmpty && o.items.isNotEmpty ? o.items : merged[idx].items,
-          );
-        }
-      }
-
-      // Sync all merged orders with SharedPreferences overrides (which might be more recent than DB)
-      if (prefs != null) {
-        for (int i = 0; i < merged.length; i++) {
-          merged[i] = _syncOrderWithLatestStatus(merged[i], prefs);
-        }
-      }
-
-      return merged;
+      return _mergeDatabaseOrders(dbOrders, prefs);
     } catch (e) {
       debugPrint('[SupabaseService] Error fetching orders: $e');
       return List<OrderModel>.from(_localOrders);
@@ -1805,31 +1838,7 @@ class SupabaseService {
         return OrderModel.fromJson(mapCopy, items: items);
       }).toList();
 
-      final merged = <OrderModel>[..._localOrders];
-      for (final o in dbOrders) {
-        final cleanDbNum = o.orderNumber.replaceAll('#', '').trim();
-        final idx = merged.indexWhere((m) {
-          final cleanMNum = m.orderNumber.replaceAll('#', '').trim();
-          return m.id == o.id || m.orderNumber == o.orderNumber || cleanMNum == cleanDbNum;
-        });
-
-        if (idx == -1) {
-          merged.add(o);
-        } else {
-          merged[idx] = merged[idx].copyWith(
-            status: o.status,
-            items: merged[idx].items.isEmpty && o.items.isNotEmpty ? o.items : merged[idx].items,
-          );
-        }
-      }
-
-      if (prefs != null) {
-        for (int i = 0; i < merged.length; i++) {
-          merged[i] = _syncOrderWithLatestStatus(merged[i], prefs);
-        }
-      }
-
-      return merged;
+      return _mergeDatabaseOrders(dbOrders, prefs);
     } catch (e) {
       debugPrint('[SupabaseService] Error getting store orders: $e');
       return List<OrderModel>.from(_localOrders);
@@ -2059,6 +2068,38 @@ class SupabaseService {
   /// Get the latest order status across browser tabs (via shared storage) and DB
   Future<OrderStatus?> getLatestOrderStatus(String orderIdOrNumber) async {
     final cleanId = orderIdOrNumber.replaceAll('#', '').trim();
+
+    // 0. Online, the database is the source of truth. (A delivery completed in
+    //    another browser or Incognito window only exists there, never in this
+    //    browser's saved storage.)
+    if (_isInitialized) {
+      try {
+        final query = client.from('orders').select('*, order_items(*)');
+        final res = _isUuid(cleanId)
+            ? await query.eq('id', cleanId).maybeSingle().timeout(const Duration(seconds: 3))
+            : await query.or('order_number.eq.$cleanId,order_number.eq.#$cleanId').maybeSingle().timeout(const Duration(seconds: 3));
+        if (res != null && res['order_status'] != null) {
+          final map = Map<String, dynamic>.from(res);
+          final (items, cleanInstructions) = _extractItemsAndInstructions(map);
+          map['delivery_instructions'] = cleanInstructions;
+          final db = OrderModel.fromJson(map, items: items);
+          SharedPreferences? prefs;
+          try {
+            prefs = await SharedPreferences.getInstance();
+          } catch (_) {}
+          final before = getOrderById(db.id) ?? getOrderById(db.orderNumber);
+          _mergeDatabaseOrders([db], prefs);
+          final after = getOrderById(db.id) ?? getOrderById(db.orderNumber);
+          if (before != null && after != null &&
+              (before.status != after.status || before.deliveryStage != after.deliveryStage || before.riderId != after.riderId)) {
+            _notifyOrdersChanged();
+          }
+          return db.status;
+        }
+      } catch (_) {
+        // Fall back to this browser's copy below.
+      }
+    }
 
     // 1. Check shared storage across browser tabs with reload() for live updates
     try {
@@ -2712,6 +2753,42 @@ class SupabaseService {
     String vehicleType = 'bike',
     DeliveryPartnerStatus status = DeliveryPartnerStatus.offline, // Default to offline!
   }) async {
+    if (_isInitialized) {
+      // Online: the database creates the id (delivery_partners.id is a UUID;
+      // the old "rider-<timestamp>" ids were always rejected, silently, so
+      // partners were never saved). Errors are reported to the dialog.
+      try {
+        final row = await client
+            .from('delivery_partners')
+            .insert({
+              'name': name,
+              'phone': phone,
+              'vehicle_number': vehicleNumber,
+              'vehicle_type': vehicleType,
+              'status': status.value,
+              'current_lat': DeliveryConfig.defaultStoreLatitude,
+              'current_lng': DeliveryConfig.defaultStoreLongitude,
+            })
+            .select()
+            .single();
+        final saved = DeliveryPartnerModel.fromJson(Map<String, dynamic>.from(row));
+        _localRiders.add(saved);
+        await _persistCustomRiders();
+        _notifyRidersChanged();
+        return saved;
+      } on PostgrestException catch (e) {
+        debugPrint('[SupabaseService] Error adding delivery partner to DB: ${e.code} ${e.message}');
+        if (e.code == '23505') {
+          throw const InventoryException('DUPLICATE_PHONE', 'A delivery partner with this phone number is already registered.');
+        }
+        if (e.code == '42501' || e.message.contains('row-level security')) {
+          throw const InventoryException('NOT_AUTHORISED', 'Only signed-in store staff can register delivery partners.');
+        }
+        throw InventoryException('ERROR', 'Could not register the delivery partner: ${e.message}');
+      }
+    }
+
+    // Offline demo mode: keep the partner on this device only.
     // Millisecond timestamps collide when two partners are added back to back
     // (duplicate IDs → duplicate list entries); suffix until unique.
     final base = 'rider-${DateTime.now().millisecondsSinceEpoch}';
@@ -2735,14 +2812,6 @@ class SupabaseService {
     _localRiders.add(rider);
     await _persistCustomRiders();
     _notifyRidersChanged();
-
-    if (_isInitialized) {
-      try {
-        await client.from('delivery_partners').insert(rider.toJson());
-      } catch (e) {
-        debugPrint('[SupabaseService] Error adding delivery partner to DB: $e');
-      }
-    }
     return rider;
   }
 

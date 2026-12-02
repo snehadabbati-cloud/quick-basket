@@ -7,7 +7,9 @@ import 'admin_dashboard_screen.dart';
 /// Store Manager Staff Authentication Screen conforming to PRD Section 5.1 & 6.
 /// Enforces Role-Based Access Control (RBAC) via Supabase Auth & user_roles.
 class AdminLoginScreen extends StatefulWidget {
-  const AdminLoginScreen({super.key});
+  /// Shown above the form, e.g. why the previous admin session ended.
+  final String? notice;
+  const AdminLoginScreen({super.key, this.notice});
 
   @override
   State<AdminLoginScreen> createState() => _AdminLoginScreenState();
@@ -20,6 +22,12 @@ class _AdminLoginScreenState extends State<AdminLoginScreen> {
   bool _obscurePassword = true;
   bool _keepSignedIn = true;
   String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _errorMessage = widget.notice;
+  }
 
   @override
   void dispose() {
