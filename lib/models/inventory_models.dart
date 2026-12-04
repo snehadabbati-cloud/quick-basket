@@ -156,6 +156,13 @@ class InventoryException implements Exception {
         return const InventoryException('NOT_IN_ORDER', 'You can only review products from this order.');
       case 'REASON_REQUIRED':
         return const InventoryException('REASON_REQUIRED', 'Give a reason for hiding this review.');
+      // Tips (Phase 2)
+      case 'INVALID_TIP':
+        return const InventoryException('INVALID_TIP', 'Tips are whole rupees from ₹1 to ₹500.');
+      case 'TIP_WINDOW_CLOSED':
+        return const InventoryException('TIP_WINDOW_CLOSED', 'Tips can be added within 48 hours of delivery.');
+      case 'TIP_ALREADY_PAID':
+        return const InventoryException('TIP_ALREADY_PAID', 'You have already tipped for this order.');
       case 'RIDER_ALREADY_LINKED':
         return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
@@ -172,6 +179,7 @@ class InventoryException implements Exception {
     'INVALID_STATUS', 'UNKNOWN_RIDER',
     'REVIEW_NOT_ALLOWED', 'REVIEW_WINDOW_CLOSED', 'REVIEW_LOCKED', 'INVALID_RATING', 'INVALID_TAG',
     'NOT_IN_ORDER', 'REASON_REQUIRED', 'UNKNOWN_REVIEW', 'INVALID_KIND',
+    'INVALID_TIP', 'TIP_WINDOW_CLOSED', 'TIP_ALREADY_PAID', 'TIP_NOT_ALLOWED', 'TIP_PAYMENT_PENDING',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

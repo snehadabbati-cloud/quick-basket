@@ -5,6 +5,7 @@ import '../../../models/order_model.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../controllers/rider_session.dart';
 import '../widgets/rider_ui.dart';
+import '../widgets/tips_ledger_card.dart';
 import 'orders_screens.dart';
 import 'rider_login_screen.dart';
 
@@ -88,6 +89,8 @@ class _RiderEarningsTabState extends State<RiderEarningsTab> {
                   ],
                 ),
               ),
+              const RSectionTitle('Tips ledger'),
+              const RiderTipsLedgerCard(),
               const SizedBox(height: 12),
               Row(
                 children: [

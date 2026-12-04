@@ -561,6 +561,152 @@ async function expectError(name, fn, code) {
        (await as(buyer, `SELECT count(*)::int n FROM admin_reviews`)).rows[0].n === 0);
     }
 
+    // ------------------------------------------------------------ Phase 2: tips and rider earnings
+    console.log('\n10. Phase 2: tips and the rider earnings ledger');
+    {
+    const buyer = customers[32], other = customers[33];
+    const tRiderUser = await mkUser(null, '+919876500002');
+    const tRider = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Tara Rao', '+91 98765 00002', 'TS 09 ZZ 2') RETURNING id`)).rows[0].id;
+    await as(tRiderUser, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1');
+    const price = Number(milk.selling_price);
+    // Acts as the Edge Functions do (service_role).
+    async function svc(sql, params = []) {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN'); await c.query('SET LOCAL ROLE service_role');
+        const r = await c.query(sql, params); await c.query('COMMIT'); return r;
+      } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+    }
+    const deliver = async (o) => {
+      await as(staff, `UPDATE orders SET rider_id = $2, rider_name = 'Tara Rao', order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [o.id, tRider]);
+      await as(tRiderUser, `SELECT set_delivery_stage($1, 'picked_up')`, [o.id]);
+      const otp = (await db.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [o.id])).rows[0].delivery_otp;
+      const r = (await as(tRiderUser, `SELECT verify_doorstep_otp($1, $2) AS r`, [o.id, otp])).rows[0].r;
+      if (!r.success) throw new Error('delivery failed: ' + r.error);
+      return o;
+    };
+    const ledger = async (tipId) => (await db.query(`SELECT * FROM rider_earnings_ledger WHERE tip_id = $1`, [tipId])).rows;
+
+    // Checkout tips
+    const cod = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price, tip_amount: 20 });
+    const codTip = (await db.query(`SELECT * FROM tips WHERE order_id = $1`, [cod.id])).rows;
+    ok('A checkout tip is saved with the order (COD: cash, waiting for delivery)',
+       Number(cod.tip_amount) === 20 && codTip.length === 1 && codTip[0].kind === 'checkout' && codTip[0].amount_paise === 2000
+       && codTip[0].transaction_mode === 'cash' && codTip[0].status === 'awaiting_delivery' && codTip[0].rider_id === null);
+    await expectError('Checkout tips above ₹500 are refused', async () =>
+      order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price, tip_amount: 501 }), 'INVALID_TIP');
+    await expectError('Checkout tips must be whole rupees', async () =>
+      order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price, tip_amount: '10.5' }), 'INVALID_TIP');
+    await expectError('The checkout tip cannot be edited afterwards', async () =>
+      as(staff, `UPDATE orders SET tip_amount = 400 WHERE id = $1`, [cod.id]), 'ORDER_FIELD_PROTECTED');
+    ok('No earnings are credited before delivery', (await ledger(codTip[0].id)).length === 0);
+    await deliver(cod);
+    const codAfter = (await db.query(`SELECT * FROM tips WHERE id = $1`, [codTip[0].id])).rows[0];
+    const codLedger = await ledger(codTip[0].id);
+    ok('On delivery the cash tip is collected and credited to the delivering rider',
+       codAfter.status === 'collected' && codAfter.rider_id === tRider && codLedger.length === 1
+       && codLedger[0].entry_type === 'checkout_tip' && codLedger[0].amount_paise === 2000 && codLedger[0].is_real_money === true
+       && codLedger[0].payout_status === 'not_paid_out');
+    const upi = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price, tip_amount: 30, payment_method: 'upi', payment_status: 'captured' });
+    await deliver(upi);
+    const upiLedger = (await db.query(`SELECT l.* FROM rider_earnings_ledger l JOIN tips t ON t.id = l.tip_id WHERE t.order_id = $1`, [upi.id])).rows;
+    ok('A tip on a simulated online checkout is credited as NOT real money',
+       upiLedger.length === 1 && upiLedger[0].transaction_mode === 'simulated' && upiLedger[0].is_real_money === false);
+    const cancelledTip = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price, tip_amount: 15 });
+    await as(buyer, `SELECT cancel_my_order($1, 'changed mind')`, [cancelledTip.id]);
+    const voided = (await db.query(`SELECT status FROM tips WHERE order_id = $1`, [cancelledTip.id])).rows[0];
+    ok('A cancelled order voids its checkout tip (no earnings)', voided.status === 'void'
+       && (await db.query(`SELECT count(*)::int n FROM rider_earnings_ledger l JOIN tips t ON t.id = l.tip_id WHERE t.order_id = $1`, [cancelledTip.id])).rows[0].n === 0);
+
+    // Post-delivery tips
+    const o = await deliver(await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price }));
+    const prep = (amt, who = buyer, mode = 'test', orderId = o.id) =>
+      svc(`SELECT qb_tip_prepare($1, $2, $3, $4) AS r`, [who, orderId, amt, mode]).then(r => r.rows[0].r);
+    await expectError('Customers cannot open tip payments themselves (Edge Function only)', async () =>
+      as(buyer, `SELECT qb_tip_prepare($1, $2, 20, 'test')`, [buyer, o.id]), 'permission denied');
+    await expectError('Customers cannot mark a tip paid', async () =>
+      as(buyer, `SELECT qb_tip_mark_paid('order_x', 'pay_x', 2000, 'test', 'x')`), 'permission denied');
+    await expectError('Riders cannot mark a tip paid', async () =>
+      as(tRiderUser, `SELECT qb_tip_mark_paid('order_x', 'pay_x', 2000, 'test', 'x')`), 'permission denied');
+    await expectError('Live Mode is refused without approval', async () => prep(20, buyer, 'live'), 'LIVE_MODE_DISABLED');
+    await expectError('Post-delivery tips above ₹500 are refused', async () => prep(501), 'INVALID_TIP');
+    await expectError('Post-delivery tips below ₹1 are refused', async () => prep(0), 'INVALID_TIP');
+    await expectError('Only the order owner can tip', async () => prep(20, other), 'NOT_YOUR_ORDER');
+    const notDelivered = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price });
+    await expectError('An undelivered order cannot be tipped after delivery', async () =>
+      prep(20, buyer, 'test', notDelivered.id), 'TIP_NOT_ALLOWED');
+    const late = await deliver(await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price }));
+    await db.query(`UPDATE orders SET delivered_at = NOW() - INTERVAL '49 hours' WHERE id = $1`, [late.id]);
+    await expectError('Tips close 48 hours after delivery', async () => prep(20, buyer, 'test', late.id), 'TIP_WINDOW_CLOSED');
+
+    const a1 = await prep(50);
+    await svc(`SELECT qb_tip_attach_gateway_order($1, 'order_A1')`, [a1.tip_id]);
+    const a2 = await prep(20); // the customer changed the amount: attempt 1 is superseded
+    await svc(`SELECT qb_tip_attach_gateway_order($1, 'order_A2')`, [a2.tip_id]);
+    const atts = (await db.query(`SELECT razorpay_order_id, status, amount_paise, transaction_mode, rider_id FROM tips WHERE order_id = $1 ORDER BY created_at`, [o.id])).rows;
+    ok('A new attempt supersedes the unpaid one; only one is open at a time',
+       atts.length === 2 && atts[0].status === 'cancelled' && atts[1].status === 'created' && atts[1].amount_paise === 2000
+       && atts[1].transaction_mode === 'test' && atts[1].rider_id === tRider);
+    await expectError('The paid amount must match the tip (no tampering)', async () =>
+      svc(`SELECT qb_tip_mark_paid('order_A2', 'pay_1', 100, 'test', 'checkout_verify')`), 'TIP_AMOUNT_MISMATCH');
+    ok('No earnings before the server verifies the payment', (await ledger(a2.tip_id)).length === 0);
+
+    const failed1 = (await svc(`SELECT qb_tip_mark_failed('order_A2', 'pay_0', 'Card declined') AS r`)).rows[0].r;
+    ok('A failed payment is recorded as failed, with no earnings', failed1.status === 'failed' && (await ledger(a2.tip_id)).length === 0);
+    const pending = (await svc(`SELECT qb_tip_mark_pending('order_A2', 'pay_1') AS r`)).rows[0].r;
+    ok('A retried payment that is only authorised shows as pending', pending.status === 'pending');
+    await expectError('No new attempt while a payment is pending', async () => prep(30), 'TIP_PAYMENT_PENDING');
+    const paid = (await svc(`SELECT qb_tip_mark_paid('order_A2', 'pay_1', 2000, 'test', 'checkout_verify') AS r`)).rows[0].r;
+    const again = (await svc(`SELECT qb_tip_mark_paid('order_A2', 'pay_1', 2000, 'test', 'webhook') AS r`)).rows[0].r;
+    const l = await ledger(a2.tip_id);
+    ok('Verified payment: tip paid and the rider credited exactly once (webhook retry ignored)',
+       paid.status === 'paid' && again.already_processed === true && l.length === 1 && l[0].amount_paise === 2000
+       && l[0].entry_type === 'post_delivery_tip' && l[0].rider_id === tRider);
+    ok('A Test Mode tip is never counted as real money', l[0].transaction_mode === 'test' && l[0].is_real_money === false);
+    const lateFail = (await svc(`SELECT qb_tip_mark_failed('order_A2', 'pay_9', 'late failure event') AS r`)).rows[0].r;
+    ok('A late "failed" event never undoes a paid tip', lateFail.status === 'paid');
+    await expectError('Only one tip per order', async () => prep(10), 'TIP_ALREADY_PAID');
+    const dup = (await svc(`SELECT qb_tip_mark_paid('order_A1', 'pay_2', 5000, 'test', 'webhook') AS r`)).rows[0].r;
+    ok('Money for a superseded attempt after a paid tip is flagged for refund, not credited',
+       dup.status === 'refund_required' && (await ledger(a1.tip_id)).length === 0);
+    ok('The payout total stays zero: payouts are not implemented',
+       (await db.query(`SELECT count(*)::int n FROM rider_earnings_ledger WHERE payout_status <> 'not_paid_out'`)).rows[0].n === 0);
+    await expectError('The ledger is append-only (even for the database owner)', async () =>
+      db.query(`UPDATE rider_earnings_ledger SET amount_paise = 1 WHERE tip_id = $1`, [a2.tip_id]), 'LEDGER_APPEND_ONLY');
+    await expectError('The database refuses Live Mode tips outright', async () =>
+      db.query(`INSERT INTO tips (order_id, kind, amount_paise, status, transaction_mode, gateway) VALUES ($1, 'post_delivery', 100, 'created', 'live', 'razorpay')`, [o.id]), 'tips_no_live_mode');
+
+    // Webhook de-duplication
+    const first = (await svc(`SELECT qb_payment_event_first_seen('evt_1', 'payment.captured', 'order_A2', 'pay_1', '{}'::jsonb) AS r`)).rows[0].r;
+    const second = (await svc(`SELECT qb_payment_event_first_seen('evt_1', 'payment.captured', 'order_A2', 'pay_1', '{}'::jsonb) AS r`)).rows[0].r;
+    ok('Each webhook event is processed only once', first === true && second === false);
+
+    // What each party can read
+    const st = (await as(buyer, `SELECT my_order_tip($1) AS r`, [o.id])).rows[0].r;
+    ok('The customer sees the paid tip, its Test Mode label and that tipping is closed',
+       st.eligible === false && st.code === 'TIP_ALREADY_PAID' && st.post_delivery_tip.status === 'paid'
+       && st.post_delivery_tip.transaction_mode === 'test' && Number(st.post_delivery_tip.amount) === 20);
+    await expectError('Another customer cannot read this tip state', async () =>
+      as(other, `SELECT my_order_tip($1)`, [o.id]), 'NOT_YOUR_ORDER');
+    const earn = (await as(tRiderUser, `SELECT my_rider_earnings() AS r`)).rows[0].r;
+    ok('The rider sees earnings with real and not-real money kept apart, and no payouts',
+       Number(earn.real_money_total) === 20 && Number(earn.not_real_money_total) === 50 && earn.payouts_enabled === false
+       && Number(earn.paid_out_total) === 0 && earn.entries.length === 3, JSON.stringify({ r: earn.real_money_total, t: earn.not_real_money_total }));
+    ok('Customers cannot read the earnings ledger', (await as(buyer, `SELECT count(*)::int n FROM rider_earnings_ledger`)).rows[0].n === 0);
+    ok('Other customers cannot read someone else\'s tips', (await as(other, `SELECT count(*)::int n FROM tips`)).rows[0].n === 0);
+    ok('The rider reads only their own tips', (await as(tRiderUser, `SELECT count(*)::int n FROM tips WHERE rider_id <> $1`, [tRider])).rows[0].n === 0
+       && (await as(tRiderUser, `SELECT count(*)::int n FROM tips`)).rows[0].n > 0);
+    await expectError('Nobody writes tips directly', async () =>
+      as(buyer, `INSERT INTO tips (order_id, kind, amount_paise, status, transaction_mode, gateway) VALUES ($1, 'post_delivery', 100, 'paid', 'test', 'razorpay')`, [o.id]), 'permission denied');
+    await expectError('Nobody writes the ledger directly', async () =>
+      as(tRiderUser, `INSERT INTO rider_earnings_ledger (rider_id, entry_type, amount_paise, transaction_mode, is_real_money) VALUES ($1, 'post_delivery_tip', 99999, 'live', true)`, [tRider]), 'permission denied');
+    ok('Staff see every tip in the admin list; customers see none',
+       (await as(staff, `SELECT count(*)::int n FROM admin_tips WHERE order_id = $1`, [o.id])).rows[0].n === 2
+       && (await as(buyer, `SELECT count(*)::int n FROM admin_tips`)).rows[0].n === 0);
+    ok('Payment webhook events are staff-only', (await as(buyer, `SELECT count(*)::int n FROM payment_events`)).rows[0].n === 0);
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT

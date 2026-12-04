@@ -3,6 +3,8 @@ import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../screens/order_tracking_screen.dart';
+import 'rate_order_sheet.dart';
+import 'tip_rider_card.dart';
 
 /// Order history card (PRD 4.10): number, date, status pill, item thumbnails,
 /// total and actions — Track order (active) or View details + Reorder (past).
@@ -218,6 +220,13 @@ class OrderCard extends StatelessWidget {
                   'Paid via ${order.paymentMethod == 'cod' ? 'Cash on Delivery' : 'UPI / Card'}',
                   style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
+                if (order.status == OrderStatus.delivered) ...[
+                  // Rate the delivery and tip the rider here too, not only on the tracking screen.
+                  const SizedBox(height: 16),
+                  OrderRatingCard(order: order),
+                  const SizedBox(height: 12),
+                  PostDeliveryTipCard(order: order),
+                ],
                 const SizedBox(height: 18),
                 ElevatedButton(
                   onPressed: () {

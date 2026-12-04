@@ -15,6 +15,7 @@ import '../models/delivery_area_model.dart';
 import '../models/delivery_partner_model.dart';
 import '../models/inventory_models.dart';
 import '../models/review_models.dart';
+import '../models/tip_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -1178,6 +1179,8 @@ class SupabaseService {
           'delivery_fee': deliveryFee,
           'taxes': packagingFee,
           'grand_total': grandTotal,
+          // Saved as the order's checkout tip (whole rupees, max ₹500, checked by the database).
+          if (tipAmount > 0) 'tip_amount': tipAmount.round(),
           'payment_method': paymentMethod,
           'payment_status': paymentMethod == 'cod' ? 'pending' : 'captured',
           'delivery_otp': otp,
@@ -2385,6 +2388,83 @@ class SupabaseService {
       return RiderFeedback.fromJson(Map<String, dynamic>.from(res as Map));
     } catch (e) {
       debugPrint('[SupabaseService] Error loading rider feedback: $e');
+      return null;
+    }
+  }
+
+  // ==========================================
+  // TIPS & RIDER EARNINGS (Phase 2)
+  // Payments go through Edge Functions only; the Razorpay secret never
+  // reaches the app, and only the server marks a tip paid.
+  // ==========================================
+
+  /// Tip state for one of the signed-in customer's delivered orders.
+  Future<OrderTipState?> getOrderTip(String orderId) async {
+    if (!_isInitialized || !_isUuid(orderId)) return null;
+    try {
+      final res = await client.rpc('my_order_tip', params: {'p_order_id': orderId});
+      return OrderTipState.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading order tip: $e');
+      return null;
+    }
+  }
+
+  InventoryException _tipError(Object e) {
+    if (e is FunctionException) {
+      final d = e.details;
+      final code = d is Map ? '${d['code'] ?? 'ERROR'}' : 'ERROR';
+      final msg = d is Map ? '${d['message'] ?? ''}' : '';
+      return InventoryException(code, switch (code) {
+        'PAYMENTS_NOT_CONFIGURED' => 'Online tipping is not set up yet.',
+        'LIVE_MODE_DISABLED' => 'Online tipping is in test mode only.',
+        'SIGN_IN_REQUIRED' => 'Please sign in to add a tip.',
+        'GATEWAY_ERROR' => msg.isNotEmpty ? msg : 'The payment service did not respond. Please try again.',
+        _ => msg.isNotEmpty ? msg : 'Something went wrong with the tip. Please try again.',
+      });
+    }
+    return InventoryException('ERROR', 'Could not reach Quick Basket. Check your connection. ($e)');
+  }
+
+  /// Opens a tip payment on the server (Razorpay order). Throws
+  /// [InventoryException] with a readable message when refused.
+  Future<TipPaymentSession> createTipOrder({required String orderId, required int amountRupees}) async {
+    if (!_isInitialized) throw const InventoryException('OFFLINE', 'Tipping needs a connection to Quick Basket.');
+    try {
+      final res = await client.functions.invoke('create_tip_order', body: {'order_id': orderId, 'amount': amountRupees});
+      return TipPaymentSession.fromJson(Map<String, dynamic>.from(res.data as Map));
+    } catch (e) {
+      throw _tipError(e);
+    }
+  }
+
+  /// Asks the server to verify a tip payment with Razorpay. Pass the Checkout
+  /// response after success; pass only [razorpayOrderId] to re-check after a
+  /// failure, cancel or pending payment. Returns the tip status the server
+  /// decided: paid | pending | failed | created | refund_required.
+  Future<String> verifyTipPayment({required String razorpayOrderId, String? paymentId, String? signature}) async {
+    if (!_isInitialized) throw const InventoryException('OFFLINE', 'Tipping needs a connection to Quick Basket.');
+    try {
+      final res = await client.functions.invoke('verify_tip_payment', body: {
+        'razorpay_order_id': razorpayOrderId,
+        if (paymentId != null && paymentId.isNotEmpty) 'razorpay_payment_id': paymentId,
+        if (signature != null && signature.isNotEmpty) 'razorpay_signature': signature,
+      });
+      return '${(res.data as Map)['status'] ?? 'pending'}';
+    } catch (e) {
+      throw _tipError(e);
+    }
+  }
+
+  /// The signed-in rider's tip earnings from the ledger (real and test money
+  /// kept apart; payouts are not implemented).
+  Future<RiderEarningsLedger?> getMyRiderEarnings() async {
+    if (!_isInitialized) return null;
+    try {
+      final res = await client.rpc('my_rider_earnings');
+      return RiderEarningsLedger.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading rider earnings: $e');
       return null;
     }
   }

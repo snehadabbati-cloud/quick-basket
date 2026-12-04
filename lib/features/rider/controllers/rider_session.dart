@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../models/delivery_partner_model.dart';
 import '../../../models/order_model.dart';
+import '../../../models/review_models.dart';
+import '../../../models/tip_models.dart';
 import '../../../services/supabase_service.dart';
 import '../data/test_rider_fixtures.dart';
 
@@ -122,6 +125,12 @@ class RiderSession extends ChangeNotifier {
   int _syncUsers = 0;
   bool _refreshing = false;
   String _signature = '';
+
+  // Tips and ratings for the notification feed (fetched every 15 s, not every poll).
+  static Duration extrasInterval = const Duration(seconds: 15);
+  DateTime? _extrasFetchedAt;
+  List<RiderNotification> _tipNotes = const [];
+  List<RiderNotification> _ratingNotes = const [];
 
   SupabaseService get _svc => SupabaseService();
 
@@ -393,7 +402,8 @@ class RiderSession extends ChangeNotifier {
       }
 
       if (_rider?.id != current.id) return; // logged out meanwhile
-      final sig = _signatureOf(rider, orders);
+      await _refreshExtras(rider.id, force: force);
+      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}|r${_ratingNotes.length}';
       _rider = rider;
       _orders = orders;
       if (force || sig != _signature) {
@@ -568,8 +578,77 @@ class RiderSession extends ChangeNotifier {
       final last = codCollectedToday.map(_doneAt).reduce((a, b) => a.isAfter(b) ? a : b);
       list.add(RiderNotification('Hand over COD cash', '₹${codCashToday.round()} collected today — hand it over at the store before your shift ends.', last, 'cash'));
     }
+    list.addAll(_tipNotes);
+    list.addAll(_ratingNotes);
     list.sort((a, b) => b.time.compareTo(a.time));
     return list;
+  }
+
+  /// Tips (from the server's earnings ledger) and new customer ratings.
+  /// Ratings are not linked to an order or customer (Phase 1 privacy), so a
+  /// rating notification is created when the rider's rating count goes up.
+  Future<void> _refreshExtras(String riderId, {bool force = false}) async {
+    if (!_svc.isInitialized) return;
+    final now = clock();
+    if (!force && _extrasFetchedAt != null && now.difference(_extrasFetchedAt!) < extrasInterval) return;
+    _extrasFetchedAt = now;
+    try {
+      final ledger = await _svc.getMyRiderEarnings();
+      if (ledger != null) {
+        _tipNotes = [
+          for (final e in ledger.entries)
+            RiderNotification(
+              '${e.entryType == 'checkout_tip' ? 'Checkout tip' : 'Tip received'} · ₹${e.amount.round()}',
+              '${e.orderNumber ?? 'An order'}${e.isRealMoney ? '' : ' · ${TipModes.label(e.transactionMode)} — not real money'}',
+              e.createdAt,
+              'tip',
+            ),
+        ];
+      }
+      final fb = await _svc.getMyRiderFeedback();
+      if (fb != null) await _trackRatings(riderId, fb.ratingCount, fb.recent);
+    } catch (_) {}
+  }
+
+  Future<void> _trackRatings(String riderId, int count, List<({int rating, List<String> tags, DateTime? date})> recent) async {
+    final prefs = await SharedPreferences.getInstance();
+    final countKey = 'qb_rider_rating_count_$riderId';
+    final notesKey = 'qb_rider_rating_notes_$riderId';
+    final seen = prefs.getInt(countKey);
+    final stored = <Map<String, dynamic>>[];
+    try {
+      stored.addAll((jsonDecode(prefs.getString(notesKey) ?? '[]') as List).map((e) => Map<String, dynamic>.from(e as Map)));
+    } catch (_) {}
+    if (seen == null || count > seen) {
+      // First run: show the recent ratings at their (date-only) time.
+      // Afterwards: the newly arrived ones, at the time they were noticed.
+      final fresh = seen == null ? recent : recent.take(count - seen).toList();
+      for (final r in fresh.reversed) {
+        stored.add({
+          'rating': r.rating,
+          'tags': r.tags,
+          'time': (seen == null ? (r.date ?? clock()) : clock()).toIso8601String(),
+        });
+      }
+      while (stored.length > 20) {
+        stored.removeAt(0);
+      }
+      await prefs.setString(notesKey, jsonEncode(stored));
+      await prefs.setInt(countKey, count);
+    } else if (count < seen) {
+      await prefs.setInt(countKey, count); // a review was hidden by staff
+    }
+    _ratingNotes = [
+      for (final n in stored)
+        RiderNotification(
+          'New rating · ${n['rating']}★',
+          (n['tags'] as List?)?.isNotEmpty == true
+              ? (n['tags'] as List).map((t) => RiderReviewTags.label('$t')).join(', ')
+              : 'A customer rated your delivery',
+          DateTime.tryParse(n['time'] as String? ?? '') ?? clock(),
+          'rating',
+        ),
+    ];
   }
 
   int get unreadNotifications {

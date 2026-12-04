@@ -68,7 +68,7 @@ class _OrderRatingCardState extends State<OrderRatingCard> {
       final until = [s.rider?.editableUntil, ...s.products.map((p) => p.editableUntil)]
           .whereType<DateTime>()
           .fold<DateTime?>(null, (a, b) => a == null || b.isAfter(a) ? b : a);
-      subtitle = 'Thanks for rating! You can edit until ${until == null ? 'tomorrow' : '${qbFriendlyDate(until)}, ${qbTime(until)}'}.';
+      subtitle = 'Thanks for rating! You can edit until ${until == null ? 'tomorrow' : qbFriendlyDate(until)}.';
     } else if (canAddMore) {
       subtitle = 'Thanks! You can still rate the items you skipped.';
     } else {

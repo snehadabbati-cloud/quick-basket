@@ -58,6 +58,9 @@
   </script>
 </head>
 <body>
+  <!-- Razorpay Checkout (post-delivery tips). Only the public key id is ever
+       used in the browser; the secret stays in Supabase Edge Function secrets. -->
+  <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

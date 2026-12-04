@@ -6,6 +6,7 @@ import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../widgets/order_card.dart';
 import '../widgets/rate_order_sheet.dart';
+import '../widgets/tip_rider_card.dart';
 
 /// Live order tracking (PRD 4.10)
 ///
@@ -414,7 +415,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                     ],
                   ),
                 ),
-                SizedBox(height: 210, child: _RouteMap(riderName: _activeOrder.riderName)),
+                SizedBox(height: 210, child: _RouteMap(riderName: _activeOrder.riderName, status: _currentStatus, stage: _activeOrder.deliveryStage)),
                 Transform.translate(
                   offset: const Offset(0, -18),
                   child: Padding(
@@ -493,7 +494,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                           _riderCard(shadow: true),
                           const SizedBox(height: 12),
                           if (!_isDelivered) ...[_otpCard(), const SizedBox(height: 12)],
-                          if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 12)],
+                          if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 12), PostDeliveryTipCard(order: _activeOrder), const SizedBox(height: 12)],
                         ],
                         _timelineCard(),
                         const SizedBox(height: 12),
@@ -536,6 +537,8 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     String subtitle;
     if (!hasRider) {
       subtitle = 'Dark store is dispatching the nearest partner';
+    } else if (_isDelivered || _activeOrder.deliveryStage == 'delivered') {
+      subtitle = 'Delivered your order · $riderVehicle';
     } else {
       switch (_activeOrder.deliveryStage) {
         case 'out_for_delivery':
@@ -934,7 +937,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                   height: 520,
                                   decoration: qbCard(radius: 22),
                                   clipBehavior: Clip.antiAlias,
-                                  child: _RouteMap(large: true, riderName: _activeOrder.riderName),
+                                  child: _RouteMap(large: true, riderName: _activeOrder.riderName, status: _currentStatus, stage: _activeOrder.deliveryStage),
                                 ),
                               ),
                               const SizedBox(width: 20),
@@ -1011,7 +1014,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                       const SizedBox(height: 16),
                                     ],
                                     if (!_isCancelled) ...[_riderCard(), const SizedBox(height: 16)],
-                                    if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 16)],
+                                    if (_isDelivered) ...[OrderRatingCard(order: _activeOrder), const SizedBox(height: 16), PostDeliveryTipCard(order: _activeOrder), const SizedBox(height: 16)],
                                     _timelineCard(),
                                     const SizedBox(height: 16),
                                     _summaryCard(showHelp: true),
@@ -1038,7 +1041,21 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
 class _RouteMap extends StatelessWidget {
   final bool large;
   final String? riderName;
-  const _RouteMap({this.large = false, this.riderName});
+  final OrderStatus? status;
+  final String? stage;
+  const _RouteMap({this.large = false, this.riderName, this.status, this.stage});
+
+  /// Map caption that follows the real order status (it used to always say
+  /// "Rider on the way", even after delivery).
+  (String, String) get _caption {
+    final rider = riderName ?? 'Delivery partner';
+    if (status == OrderStatus.delivered || stage == 'delivered') return ('Delivered', '$rider delivered your order');
+    if (status == OrderStatus.cancelled) return ('Order cancelled', 'This order will not be delivered');
+    if (status == OrderStatus.outForDelivery || stage == 'out_for_delivery') return ('Rider on the way', '$rider is heading to you');
+    if (stage == 'picked_up' || stage == 'reached_store') return ('At the store', '$rider is picking up your order');
+    if (riderName != null && riderName!.trim().isNotEmpty) return ('Partner assigned', '$rider is heading to the store');
+    return ('Preparing your order', 'Packing at the dark store');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1120,8 +1137,8 @@ class _RouteMap extends StatelessWidget {
                     ),
                     child: Text.rich(
                       TextSpan(children: [
-                        const TextSpan(text: 'Rider on the way', style: TextStyle(fontWeight: FontWeight.w800)),
-                        TextSpan(text: ' · ${riderName ?? "Delivery partner"} is heading to you'),
+                        TextSpan(text: _caption.$1, style: const TextStyle(fontWeight: FontWeight.w800)),
+                        TextSpan(text: ' · ${_caption.$2}'),
                       ]),
                       style: const TextStyle(fontSize: 13),
                     ),

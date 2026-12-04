@@ -659,6 +659,8 @@ class _RiderNotificationsScreenState extends State<RiderNotificationsScreen> {
                       'delivered' => (Icons.task_alt_rounded, AppColors.primaryLight, AppColors.primaryDeep),
                       'cash' => (Icons.payments_outlined, AppColors.accentLight, AppColors.accentInk),
                       'cancelled' => (Icons.cancel_outlined, AppColors.errorLight, AppColors.error),
+                      'tip' => (Icons.volunteer_activism_rounded, AppColors.primaryLight, AppColors.primaryDeep),
+                      'rating' => (Icons.star_rounded, const Color(0xFFFFF4D1), const Color(0xFFB07D00)),
                       _ => (Icons.delivery_dining_rounded, AppColors.infoLight, AppColors.info),
                     };
                     final unread = i < _unreadCount;
