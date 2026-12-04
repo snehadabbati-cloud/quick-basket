@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1401,7 +1402,16 @@ class SupabaseService {
     bool same(OrderModel a, OrderModel b) =>
         a.id == b.id || a.orderNumber.replaceAll('#', '').trim() == b.orderNumber.replaceAll('#', '').trim();
 
+    bool differs(OrderModel a, OrderModel b) =>
+        a.status != b.status ||
+        a.deliveryStage != b.deliveryStage ||
+        a.riderId != b.riderId ||
+        a.pickedUpAt != b.pickedUpAt ||
+        a.deliveredAt != b.deliveredAt ||
+        a.paymentStatus != b.paymentStatus;
+
     final writing = _orderWritesInFlight > 0;
+    var changed = false;
     final merged = <OrderModel>[];
     for (final local in _localOrders) {
       if (dbOrders.any((o) => same(o, local))) continue;
@@ -1412,11 +1422,19 @@ class SupabaseService {
       final local = i == -1 ? null : _localOrders[i];
       // Keep the local item list only when the database row came without items.
       final fresh = local != null && o.items.isEmpty && local.items.isNotEmpty ? o.copyWith(items: local.items) : o;
-      if (i != -1 && !writing) {
+      if (local != null && !writing && differs(local, fresh)) {
         _localOrders[i] = fresh;
         if (prefs != null) _forgetSavedOrderState(prefs, fresh);
+        changed = true;
       }
       merged.add(fresh);
+    }
+    if (changed) {
+      // Overwrite this browser's saved copy too; otherwise the next poll
+      // reloads the old status from storage (e.g. "waiting for rider to
+      // accept" after the rider already picked the order up elsewhere).
+      unawaited(_persistCustomOrders());
+      _notifyOrdersChanged();
     }
     merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return merged;
@@ -2087,13 +2105,7 @@ class SupabaseService {
           try {
             prefs = await SharedPreferences.getInstance();
           } catch (_) {}
-          final before = getOrderById(db.id) ?? getOrderById(db.orderNumber);
-          _mergeDatabaseOrders([db], prefs);
-          final after = getOrderById(db.id) ?? getOrderById(db.orderNumber);
-          if (before != null && after != null &&
-              (before.status != after.status || before.deliveryStage != after.deliveryStage || before.riderId != after.riderId)) {
-            _notifyOrdersChanged();
-          }
+          _mergeDatabaseOrders([db], prefs); // updates the local copy and notifies screens if it changed
           return db.status;
         }
       } catch (_) {
