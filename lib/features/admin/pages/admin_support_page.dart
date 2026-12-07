@@ -724,12 +724,8 @@ class _AdminTicketChatState extends State<AdminTicketChat> {
   }
 
   Future<void> _pickPhoto() async {
-    final picked = await _chat.pickPhoto();
-    if (!mounted) return;
-    if (picked == null) {
-      if (!kIsWeb) _snack('Adding photos works in the web app for now.');
-      return;
-    }
+    final picked = await pickSupportPhoto(context, _chat);
+    if (!mounted || picked == null) return;
     setState(() => _busy = true);
     try {
       final path = await _chat.uploadPhoto(picked.bytes, picked.fileName);

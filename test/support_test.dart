@@ -43,6 +43,7 @@ class _Fake {
   List<Map<String, dynamic>> queue = [];
   final changes = ValueNotifier<int>(0);
   bool photoAvailable = true;
+  final photoSources = <bool>[];
 
   SupportBackend get backend => SupportBackend(
         myTickets: () async => queue.map(SupportTicket.fromJson).toList(),
@@ -72,8 +73,8 @@ class _Fake {
         markRead: (id) async => read.add(id),
         uploadPhoto: (bytes, name) async => 'user-1/$name',
         photoUrl: (_) async => null,
-        pickPhoto: () async =>
-            photoAvailable ? ImageFileResult(bytes: Uint8List.fromList(_png), fileName: 'eggs.png') : null,
+        pickPhoto: ({fromCamera = false}) async =>
+            (photoSources..add(fromCamera)).isNotEmpty && photoAvailable ? ImageFileResult(bytes: Uint8List.fromList(_png), fileName: 'eggs.png') : null,
         changes: changes,
         pollEvery: const Duration(hours: 1),
       );
@@ -119,6 +120,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Add a photo (required)'));
       await tester.pumpAndSettle();
+      // On a phone: camera or gallery.
+      expect(find.text('Take photo'), findsOneWidget);
+      await tester.tap(find.text('Choose from gallery'));
+      await tester.pumpAndSettle();
+      expect(f.photoSources, [false]);
       await tester.tap(find.byKey(const Key('support-submit')));
       await tester.pumpAndSettle();
       expect(f.created.single, {'category': 'damaged_item', 'message': 'Eggs were broken', 'order': 'o1', 'photo': 'user-1/eggs.png'});
@@ -126,6 +132,24 @@ void main() {
       expect(find.byType(SupportConversation), findsOneWidget);
       expect(find.text('Eggs were broken'), findsOneWidget);
       expect(f.read, contains('new'));
+    });
+
+    testWidgets('on a phone "Take photo" opens the camera and attaches the picture', (tester) async {
+      final f = _Fake()..threads['t1'] = {
+        'ticket': _ticket(),
+        'messages': <Map<String, dynamic>>[
+          {'id': 'a', 'sender_role': 'customer', 'body': 'Eggs broken', 'created_at': '2026-12-04T09:00:00Z'},
+        ],
+      };
+      await _pump(tester, SupportChatScreen(ticketId: 't1', backend: f.backend));
+      await tester.tap(find.byTooltip('Add a photo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Take photo'));
+      await tester.pumpAndSettle();
+      expect(f.photoSources, [true]);
+      await tester.tap(find.byKey(const Key('support-send')));
+      await tester.pumpAndSettle();
+      expect(f.sent.single['photo'], 'user-1/eggs.png');
     });
 
     testWidgets('without an order only general questions are offered', (tester) async {

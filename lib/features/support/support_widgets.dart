@@ -23,7 +23,7 @@ class SupportBackend {
   final Future<void> Function(String ticketId) markRead;
   final Future<String> Function(Uint8List bytes, String fileName) uploadPhoto;
   final Future<String?> Function(String path) photoUrl;
-  final Future<ImageFileResult?> Function() pickPhoto;
+  final Future<ImageFileResult?> Function({bool fromCamera}) pickPhoto;
 
   /// Fires when tickets or messages change (Realtime).
   final Listenable changes;
@@ -61,6 +61,52 @@ class SupportBackend {
 }
 
 String _err(Object e) => e.toString().replaceFirst('Exception: ', '');
+
+/// On Android / iOS asks "Take photo" or "Choose from gallery" and returns
+/// true for the camera, false for the gallery, null if cancelled. On the web
+/// the browser's file picker handles both, so it returns false right away.
+Future<bool?> chooseSupportPhotoSource(BuildContext context) async {
+  if (kIsWeb) return false;
+  return showModalBottomSheet<bool>(
+    context: context,
+    backgroundColor: Colors.white,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+    builder: (ctx) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: const Icon(Icons.photo_camera_outlined, color: AppColors.primary),
+          title: const Text('Take photo', style: TextStyle(fontWeight: FontWeight.w700)),
+          onTap: () => Navigator.pop(ctx, true),
+        ),
+        ListTile(
+          leading: const Icon(Icons.photo_library_outlined, color: AppColors.primary),
+          title: const Text('Choose from gallery', style: TextStyle(fontWeight: FontWeight.w700)),
+          onTap: () => Navigator.pop(ctx, false),
+        ),
+      ]),
+    ),
+  );
+}
+
+/// Picks a photo for a support ticket / message (camera or gallery on
+/// phones, file picker on the web). Null when cancelled or unavailable.
+Future<ImageFileResult?> pickSupportPhoto(BuildContext context, SupportBackend backend) async {
+  final camera = await chooseSupportPhotoSource(context);
+  if (camera == null) return null;
+  try {
+    return await backend.pickPhoto(fromCamera: camera);
+  } catch (e) {
+    // e.g. camera permission refused
+    if (context.mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+        content: Text(camera
+            ? 'Could not open the camera. Allow camera access for QuickBasket in your phone settings.'
+            : 'Could not open your photos. Allow photo access for QuickBasket in your phone settings.'),
+      ));
+    }
+    return null;
+  }
+}
 
 // -----------------------------------------------------------------------------
 // Small pieces
@@ -230,12 +276,8 @@ class _SupportConversationState extends State<SupportConversation> {
   }
 
   Future<void> _pickPhoto() async {
-    final picked = await widget.backend.pickPhoto();
-    if (!mounted) return;
-    if (picked == null) {
-      if (!kIsWeb) _snack('Adding photos works in the web app for now.');
-      return;
-    }
+    final picked = await pickSupportPhoto(context, widget.backend);
+    if (!mounted || picked == null) return;
     setState(() => _sending = true);
     try {
       final path = await widget.backend.uploadPhoto(picked.bytes, picked.fileName);
@@ -593,12 +635,8 @@ class _RaiseTicketScreenState extends State<RaiseTicketScreen> {
   }
 
   Future<void> _pickPhoto() async {
-    final picked = await _backend.pickPhoto();
-    if (!mounted) return;
-    if (picked == null) {
-      if (!kIsWeb) setState(() => _error = 'Adding photos works in the web app for now.');
-      return;
-    }
+    final picked = await pickSupportPhoto(context, _backend);
+    if (!mounted || picked == null) return;
     setState(() {
       _busy = true;
       _error = null;
