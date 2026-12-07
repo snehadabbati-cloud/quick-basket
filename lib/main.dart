@@ -19,6 +19,23 @@ class QuickBasketApp extends StatelessWidget {
 
   const QuickBasketApp({super.key, this.useGoogleFonts = true});
 
+  static final Map<String, WidgetBuilder> routes = {
+    '/': (context) => const HomeScreen(),
+    '/admin': (context) => const AdminLoginScreen(),
+    '/store': (context) => const AdminLoginScreen(),
+    '/rider': (context) => const RiderLoginScreen(),
+  };
+
+  /// Opened directly (e.g. localhost:8080/#/rider), the rider app and the
+  /// admin panel start on their own. Flutter's default would put the customer
+  /// home underneath them, so every rider/admin screen showed a back arrow
+  /// that led into the customer app.
+  static List<Route<dynamic>> initialRoutes(String initialRouteName) {
+    final path = Uri.tryParse(initialRouteName)?.path ?? '/';
+    final name = routes.containsKey(path) ? path : '/';
+    return [MaterialPageRoute(settings: RouteSettings(name: name), builder: routes[name]!)];
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -26,12 +43,8 @@ class QuickBasketApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(googleFonts: useGoogleFonts),
       initialRoute: '/',
-      routes: {
-        '/': (context) => const HomeScreen(),
-        '/admin': (context) => const AdminLoginScreen(),
-        '/store': (context) => const AdminLoginScreen(),
-        '/rider': (context) => const RiderLoginScreen(),
-      },
+      routes: routes,
+      onGenerateInitialRoutes: initialRoutes,
     );
   }
 }
