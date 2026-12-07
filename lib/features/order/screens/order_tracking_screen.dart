@@ -7,6 +7,7 @@ import '../../../shared_widgets/qb_ui.dart';
 import '../widgets/order_card.dart';
 import '../widgets/rate_order_sheet.dart';
 import '../widgets/tip_rider_card.dart';
+import '../../support/support_widgets.dart';
 
 /// Live order tracking (PRD 4.10)
 ///
@@ -296,40 +297,9 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     );
   }
 
+  /// Real support ticket + chat (Phase 3).
   void _showHelp() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Help with $_orderNumber', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 8),
-              for (final opt in const [
-                (Icons.chat_bubble_outline_rounded, 'Chat with support', 'Connecting you to a support agent…'),
-                (Icons.inventory_2_outlined, 'Item missing or damaged', 'We have logged your report. Our team will call you shortly.'),
-                (Icons.schedule_rounded, 'Order is delayed', 'We have pinged your rider and the store.'),
-              ])
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: CircleAvatar(backgroundColor: AppColors.primaryLight, child: Icon(opt.$1, color: AppColors.primary)),
-                  title: Text(opt.$2, style: const TextStyle(fontWeight: FontWeight.w700)),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(opt.$3)));
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
+    CustomerSupport.openForOrder(context, orderId: _activeOrder.id, orderNumber: _orderNumber);
   }
 
   void _viewBill() {

@@ -4,6 +4,7 @@ import '../../../core/config/delivery_config.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/delivery_partner_model.dart';
 import '../../../models/review_models.dart';
+import '../../../models/support_models.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../controllers/rider_profile_repository.dart';
@@ -11,6 +12,7 @@ import '../controllers/rider_session.dart';
 import '../widgets/rider_helpers.dart';
 import '../widgets/rider_ui.dart';
 import 'rider_login_screen.dart';
+import '../../support/support_widgets.dart';
 
 void _go(BuildContext context, Widget w) => Navigator.of(context).push(riderRoute(w));
 
@@ -884,6 +886,44 @@ class RiderSupportScreen extends StatelessWidget {
                 ),
                 const Icon(Icons.call_rounded, color: AppColors.primaryDeep),
               ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          RCard(
+            key: const Key('rider-support-chat'),
+            onTap: () {
+              if (!SupabaseService().supportAvailable) {
+                riderToast(context, 'Support chat needs you to be signed in and online.');
+                return;
+              }
+              Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const MyTicketsScreen(newTicketCategories: SupportCategory.riderGeneral)));
+            },
+            child: ValueListenableBuilder<int>(
+              valueListenable: RiderSession().supportUnread,
+              builder: (context, unread, _) => Row(
+                children: [
+                  const Icon(Icons.chat_outlined, color: AppColors.primaryDeep),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Chat with support', style: TextStyle(fontWeight: FontWeight.w800)),
+                        Text('Your tickets and replies from the store team',
+                            style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                      ],
+                    ),
+                  ),
+                  if (unread > 0)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(color: AppColors.primary, borderRadius: BorderRadius.circular(10)),
+                      child: Text('$unread new', style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w800)),
+                    ),
+                  const Icon(Icons.chevron_right_rounded),
+                ],
+              ),
             ),
           ),
           const RSectionTitle('FAQs'),

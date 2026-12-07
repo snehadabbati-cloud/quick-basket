@@ -14,6 +14,7 @@ import '../pages/admin_overview_page.dart';
 import '../pages/admin_products_page.dart';
 import '../pages/admin_reports_page.dart';
 import '../pages/admin_reviews_page.dart';
+import '../pages/admin_support_page.dart';
 import '../pages/admin_settings_page.dart';
 import '../widgets/admin_order_details_dialog.dart';
 import '../widgets/assign_rider_dialog.dart';
@@ -23,6 +24,7 @@ import '../widgets/admin_ui.dart';
 import 'admin_categories_screen.dart';
 import 'admin_inventory_screen.dart';
 import 'admin_login_screen.dart';
+import '../../../models/support_models.dart';
 
 /// Dark Store Operations Command Center conforming to PRD Section 6
 ///
@@ -56,6 +58,14 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   final TextEditingController _searchController = TextEditingController();
   AdminOrderAction? _lastAction;
   final Map<String, String> _customerNames = {};
+  int _supportUnread = 0;
+  int _ticks = 0;
+
+  /// Support tickets for the notification bell (staff queue).
+  List<SupportTicket> _supportQueue = const [];
+  Set<String>? _seenTicketIds;
+  String? _supportFocus;
+  bool _supportLoading = false;
 
   @override
   void initState() {
@@ -63,10 +73,52 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     _fetchOrders();
     // 1. Subscribe to reactive order events (instant local updates)
     SupabaseService().ordersNotifier.addListener(_onOrdersNotifierChanged);
+    // New tickets / messages arrive through Realtime.
+    SupabaseService().supportNotifier.addListener(_refreshSupportUnread);
     // 2. Fallback polling for remote database syncing (1s for instant cross-tab order state)
     _pollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) {
       if (_staffLoginReplaced()) return;
       _fetchOrders(silent: true);
+      if (_ticks++ % 15 == 0) _refreshSupportUnread();
+    });
+  }
+
+  /// Sidebar badge, notification bell and "new ticket" alerts.
+  Future<void> _refreshSupportUnread() async {
+    final svc = SupabaseService();
+    if (!svc.supportAvailable || _supportLoading || _ended) return;
+    _supportLoading = true;
+    try {
+      final list = await svc.getAdminSupportQueue();
+      if (!mounted) return;
+      final ids = list.map((t) => t.id).toSet();
+      final fresh = _seenTicketIds == null
+          ? const <SupportTicket>[]
+          : list.where((t) => !_seenTicketIds!.contains(t.id) && t.raisedByRole != 'system').toList();
+      setState(() {
+        _supportQueue = list;
+        _supportUnread = list.fold<int>(0, (t, x) => t + x.unread);
+        _seenTicketIds = {...?_seenTicketIds, ...ids};
+      });
+      for (final t in fresh.take(3)) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          duration: const Duration(seconds: 8),
+          content: Text('New support ticket ${t.number} · ${SupportCategory.labelFor(t.category)}'
+              '${t.raiserName != null ? ' from ${t.raiserName}' : ''}'),
+          action: SnackBarAction(label: 'Open', onPressed: () => _openSupportTicket(t.id)),
+        ));
+      }
+    } catch (_) {
+      // Support not set up on the server yet, or not staff: no badge.
+    } finally {
+      _supportLoading = false;
+    }
+  }
+
+  void _openSupportTicket(String? ticketId) {
+    setState(() {
+      _supportFocus = ticketId;
+      _section = AdminSection.support;
     });
   }
 
@@ -100,6 +152,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   @override
   void dispose() {
     SupabaseService().ordersNotifier.removeListener(_onOrdersNotifierChanged);
+    SupabaseService().supportNotifier.removeListener(_refreshSupportUnread);
     _pollingTimer?.cancel();
     _searchController.dispose();
     super.dispose();
@@ -286,6 +339,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       .length;
 
   void _select(AdminSection s) {
+    if (s == AdminSection.support) _supportFocus = null;
     setState(() => _section = s);
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) Navigator.pop(context);
   }
@@ -307,6 +361,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       onToggleCollapse: collapsible ? () => setState(() => _collapsed = !_collapsed) : null,
       newOrders: _newOrders,
       lowStock: _lowStock,
+      supportUnread: _supportUnread,
       managerName: (widget.managerData['name'] as String?) ?? 'Store Manager',
       managerEmail: (widget.managerData['email'] as String?) ?? 'manager@quickbasket.com',
       storeOpen: _storeOpen,
@@ -412,17 +467,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             icon: const Icon(Icons.refresh_rounded, size: 20),
           ),
           const SizedBox(width: 8),
-          Badge(
-            isLabelVisible: _newOrders > 0,
-            label: Text('$_newOrders'),
-            backgroundColor: const Color(0xFFE5484D),
-            child: IconButton.outlined(
-              tooltip: _newOrders > 0 ? '$_newOrders new orders' : 'Notifications',
-              onPressed: () => _select(AdminSection.orders),
-              style: IconButton.styleFrom(side: const BorderSide(color: AppColors.border)),
-              icon: const Icon(Icons.notifications_none_rounded, size: 20),
-            ),
-          ),
+          _notificationBell(),
           if (!compact) ...[
             const SizedBox(width: 14),
             Container(
@@ -444,6 +489,79 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  /// Bell: new orders and support tickets waiting for a reply.
+  Widget _notificationBell() {
+    final waiting = _supportQueue.where((t) => t.unread > 0).toList()
+      ..sort((a, b) => b.lastActivity.compareTo(a.lastActivity));
+    final count = _newOrders + waiting.length;
+    return PopupMenuButton<String>(
+      key: const Key('admin-notifications'),
+      tooltip: 'Notifications',
+      offset: const Offset(0, 46),
+      constraints: const BoxConstraints(minWidth: 320, maxWidth: 360),
+      onSelected: (v) {
+        if (v == 'orders') {
+          _select(AdminSection.orders);
+        } else if (v == 'support') {
+          _openSupportTicket(null);
+        } else {
+          _openSupportTicket(v);
+        }
+      },
+      itemBuilder: (_) => [
+        const PopupMenuItem(
+          enabled: false,
+          height: 36,
+          child: Text('Notifications', style: TextStyle(fontWeight: FontWeight.w800, color: AppColors.textPrimary)),
+        ),
+        if (_newOrders > 0)
+          PopupMenuItem(
+            value: 'orders',
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const CircleAvatar(
+                  backgroundColor: AppColors.primaryLight, child: Icon(Icons.receipt_long_outlined, color: AppColors.primary)),
+              title: Text('$_newOrders new ${_newOrders == 1 ? 'order' : 'orders'}',
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Waiting to be accepted'),
+            ),
+          ),
+        for (final t in waiting.take(6))
+          PopupMenuItem(
+            value: t.id,
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const CircleAvatar(
+                  backgroundColor: AppColors.infoLight, child: Icon(Icons.support_agent_rounded, color: AppColors.info)),
+              title: Text('${t.number} · ${SupportCategory.labelFor(t.category)}',
+                  maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(
+                '${t.raiserName ?? 'Customer'}: ${t.lastMessage ?? ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: Text('${t.unread}',
+                  style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w800)),
+            ),
+          ),
+        if (count == 0)
+          const PopupMenuItem(enabled: false, child: Text("You're all caught up.")),
+        if (waiting.length > 6) const PopupMenuItem(value: 'support', child: Text('See all support tickets')),
+      ],
+      child: Badge(
+        isLabelVisible: count > 0,
+        label: Text('$count'),
+        backgroundColor: const Color(0xFFE5484D),
+        child: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: AppColors.border)),
+          child: const Icon(Icons.notifications_none_rounded, size: 20),
+        ),
       ),
     );
   }
@@ -502,6 +620,24 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         );
       case AdminSection.reviews:
         return const AdminReviewsPage();
+      case AdminSection.support:
+        return AdminSupportPage(
+          key: ValueKey('support-${_supportFocus ?? ''}'),
+          initialTicketId: _supportFocus,
+          staffName: widget.managerData['name'] as String?,
+          onOpenOrder: (orderId) {
+            final match = _orders.where((o) => o.id == orderId).toList();
+            if (match.isNotEmpty) {
+              _openOrderDetails(match.first);
+            } else {
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('That order is not in the current order list.')));
+            }
+          },
+          onUnreadChanged: (n) {
+            if (mounted && n != _supportUnread) setState(() => _supportUnread = n);
+          },
+        );
       case AdminSection.settings:
         return AdminSettingsPage(
           managerData: widget.managerData,

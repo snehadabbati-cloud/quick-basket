@@ -38,11 +38,26 @@ class EarningsSummary {
   final List<OrderModel> deliveries;
   final List<EarningsBucket> buckets;
   final int highlightIndex;
-  const EarningsSummary({required this.title, required this.deliveries, required this.buckets, required this.highlightIndex});
+  /// Tips customers paid after delivery in this period (from the server's
+  /// earnings ledger; checkout tips are already on the orders).
+  final List<EarningsLedgerEntry> afterDeliveryTips;
+
+  const EarningsSummary({
+    required this.title,
+    required this.deliveries,
+    required this.buckets,
+    required this.highlightIndex,
+    this.afterDeliveryTips = const [],
+  });
 
   int get count => deliveries.length;
   double get deliveryPay => count * DeliveryConfig.defaultPerDeliveryEarning;
-  double get tips => deliveries.fold(0.0, (s, o) => s + o.tipAmount);
+  double get checkoutTips => deliveries.fold(0.0, (s, o) => s + o.tipAmount);
+  double get tipsAfterDelivery => afterDeliveryTips.fold(0.0, (s, e) => s + e.amount);
+  double get tips => checkoutTips + tipsAfterDelivery;
+
+  /// Test Mode / simulated tips included in [tips] (not real money).
+  double get testTips => afterDeliveryTips.where((e) => !e.isRealMoney).fold(0.0, (s, e) => s + e.amount);
   double get total => deliveryPay + tips;
 }
 
@@ -131,6 +146,13 @@ class RiderSession extends ChangeNotifier {
   DateTime? _extrasFetchedAt;
   List<RiderNotification> _tipNotes = const [];
   List<RiderNotification> _ratingNotes = const [];
+  List<RiderNotification> _supportNotes = const [];
+
+  /// Tips paid after delivery (server ledger), for the earnings totals.
+  List<EarningsLedgerEntry> _afterDeliveryTips = const [];
+
+  /// Unread replies from the support team (Profile → Help & support).
+  final ValueNotifier<int> supportUnread = ValueNotifier<int>(0);
 
   SupabaseService get _svc => SupabaseService();
 
@@ -403,7 +425,7 @@ class RiderSession extends ChangeNotifier {
 
       if (_rider?.id != current.id) return; // logged out meanwhile
       await _refreshExtras(rider.id, force: force);
-      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}|r${_ratingNotes.length}';
+      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}:${_afterDeliveryTips.length}|r${_ratingNotes.length}|s${supportUnread.value}';
       _rider = rider;
       _orders = orders;
       if (force || sig != _signature) {
@@ -485,12 +507,17 @@ class RiderSession extends ChangeNotifier {
       case RiderPeriod.day:
         const labels = ['6a', '8a', '10a', '12p', '2p', '4p', '6p', '8p'];
         final list = done.where((o) => _sameDay(_doneAt(o), now)).toList();
+        final tips = _afterDeliveryTips.where((e) => _sameDay(e.createdAt, now)).toList();
         final amounts = List<double>.filled(labels.length, 0);
         for (final o in list) {
           final slot = ((_doneAt(o).hour - 6) ~/ 2).clamp(0, labels.length - 1);
           amounts[slot] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[((e.createdAt.hour - 6) ~/ 2).clamp(0, labels.length - 1)] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: 'Today · ${_dm(now)}',
           deliveries: list,
           buckets: [for (int i = 0; i < labels.length; i++) EarningsBucket(labels[i], amounts[i])],
@@ -501,11 +528,16 @@ class RiderSession extends ChangeNotifier {
         final start = DateTime(now.year, now.month, now.day).subtract(Duration(days: now.weekday - 1));
         final end = start.add(const Duration(days: 7));
         final list = done.where((o) => !_doneAt(o).isBefore(start) && _doneAt(o).isBefore(end)).toList();
+        final tips = _afterDeliveryTips.where((e) => !e.createdAt.isBefore(start) && e.createdAt.isBefore(end)).toList();
         final amounts = List<double>.filled(7, 0);
         for (final o in list) {
           amounts[_doneAt(o).weekday - 1] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[e.createdAt.weekday - 1] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: '${_dm(start)} – ${_dm(end.subtract(const Duration(days: 1)))}',
           deliveries: list,
           buckets: [for (int i = 0; i < 7; i++) EarningsBucket(labels[i], amounts[i])],
@@ -513,13 +545,18 @@ class RiderSession extends ChangeNotifier {
         );
       case RiderPeriod.month:
         final list = done.where((o) => _doneAt(o).year == now.year && _doneAt(o).month == now.month).toList();
+        final tips = _afterDeliveryTips.where((e) => e.createdAt.year == now.year && e.createdAt.month == now.month).toList();
         final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
         final weeks = ((daysInMonth - 1) ~/ 7) + 1;
         final amounts = List<double>.filled(weeks, 0);
         for (final o in list) {
           amounts[(_doneAt(o).day - 1) ~/ 7] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[(e.createdAt.day - 1) ~/ 7] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: '${_monthNames[now.month - 1]} ${now.year}',
           deliveries: list,
           buckets: [for (int i = 0; i < weeks; i++) EarningsBucket('W${i + 1}', amounts[i])],
@@ -580,6 +617,7 @@ class RiderSession extends ChangeNotifier {
     }
     list.addAll(_tipNotes);
     list.addAll(_ratingNotes);
+    list.addAll(_supportNotes);
     list.sort((a, b) => b.time.compareTo(a.time));
     return list;
   }
@@ -595,6 +633,7 @@ class RiderSession extends ChangeNotifier {
     try {
       final ledger = await _svc.getMyRiderEarnings();
       if (ledger != null) {
+        _afterDeliveryTips = ledger.entries.where((e) => e.entryType == 'post_delivery_tip').toList();
         _tipNotes = [
           for (final e in ledger.entries)
             RiderNotification(
@@ -607,6 +646,14 @@ class RiderSession extends ChangeNotifier {
       }
       final fb = await _svc.getMyRiderFeedback();
       if (fb != null) await _trackRatings(riderId, fb.ratingCount, fb.recent);
+      if (_svc.supportAvailable) {
+        final tickets = await _svc.getMySupportTickets();
+        _supportNotes = [
+          for (final t in tickets.where((t) => t.unread > 0))
+            RiderNotification('Support replied · ${t.number}', t.lastMessage ?? t.subject, t.lastActivity, 'support'),
+        ];
+        supportUnread.value = tickets.fold<int>(0, (n, t) => n + t.unread);
+      }
     } catch (_) {}
   }
 
@@ -723,11 +770,15 @@ class RiderSession extends ChangeNotifier {
     return res;
   }
 
-  Future<void> reportIssue(OrderModel o, String reason, String? note) async {
+  /// Flags the order for the store and (when online) opens a support ticket.
+  /// Returns the ticket number, if one was opened.
+  Future<String?> reportIssue(OrderModel o, String reason, String? note, {String? category}) async {
     final r = _requireRider();
-    final ok = await _svc.reportDeliveryIssue(orderId: o.id, riderId: r.id, reason: reason, note: note);
+    final ok = await _svc.reportDeliveryIssue(orderId: o.id, riderId: r.id, reason: reason, note: note, category: category);
     if (!ok) throw const RiderException('You are not assigned to this delivery.');
+    final ticket = _svc.lastIssueTicketNumber;
     await refresh(force: true);
+    return ticket;
   }
 
   // ---------------------------------------------------------------------------

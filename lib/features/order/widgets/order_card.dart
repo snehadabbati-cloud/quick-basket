@@ -5,6 +5,7 @@ import '../../../shared_widgets/qb_ui.dart';
 import '../screens/order_tracking_screen.dart';
 import 'rate_order_sheet.dart';
 import 'tip_rider_card.dart';
+import '../../support/support_widgets.dart';
 
 /// Order history card (PRD 4.10): number, date, status pill, item thumbnails,
 /// total and actions — Track order (active) or View details + Reorder (past).
@@ -228,6 +229,16 @@ class OrderCard extends StatelessWidget {
                   PostDeliveryTipCard(order: order),
                 ],
                 const SizedBox(height: 18),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    CustomerSupport.openForOrder(context, orderId: order.id, orderNumber: _number(order.orderNumber));
+                  },
+                  icon: const Icon(Icons.support_agent_rounded, size: 18),
+                  label: const Text('Get help with this order'),
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+                ),
+                const SizedBox(height: 10),
                 ElevatedButton(
                   onPressed: () {
                     Navigator.pop(ctx);

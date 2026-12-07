@@ -26,6 +26,7 @@ import '../../cart/widgets/delivery_instructions_selector.dart';
 import '../../address/screens/address_picker_sheet.dart';
 import '../../order/screens/order_tracking_screen.dart';
 import '../../order/widgets/order_card.dart';
+import '../../support/support_widgets.dart';
 
 /// Quick Basket Home Screen conforming to PRD Section 4.3
 ///
@@ -839,45 +840,9 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Help & support: the customer's tickets and live chat (Phase 3).
   void _showSupportSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (sheetContext) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text('Help & 24/7 Support', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 4),
-              const Text('We usually respond within 2 minutes.', style: TextStyle(color: AppColors.textSecondary)),
-              const SizedBox(height: 8),
-              for (final opt in const [
-                (Icons.chat_bubble_outline_rounded, 'Chat with us', 'Connecting you to a support agent…'),
-                (Icons.call_outlined, 'Call support', 'Calling Quick Basket support…'),
-                (Icons.mail_outline_rounded, 'Email us', 'Opening email to support@quickbasket.in…'),
-              ])
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: CircleAvatar(
-                    backgroundColor: AppColors.primaryLight,
-                    child: Icon(opt.$1, color: AppColors.primary),
-                  ),
-                  title: Text(opt.$2, style: const TextStyle(fontWeight: FontWeight.w700)),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _showCartSnackBar(opt.$3);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
+    CustomerSupport.openMyTickets(context);
   }
 
   void _showAbout() {

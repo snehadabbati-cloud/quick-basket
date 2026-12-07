@@ -16,6 +16,7 @@ import '../models/delivery_partner_model.dart';
 import '../models/inventory_models.dart';
 import '../models/review_models.dart';
 import '../models/tip_models.dart';
+import '../models/support_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -2504,6 +2505,220 @@ class SupabaseService {
     }
   }
 
+  // ==========================================
+  // SUPPORT TICKETS & CHAT (Phase 3; rules enforced in
+  // supabase/migrations/20261205000000_support_chat.sql)
+  // ==========================================
+
+  /// Fires when any ticket or message the signed-in user can see changes
+  /// (Realtime applies the same row-level security as the database).
+  final ValueNotifier<int> supportNotifier = ValueNotifier<int>(0);
+  RealtimeChannel? _supportChannel;
+
+  /// True when [orderId] is an order stored in Supabase (not one kept only
+  /// in this browser), so a support ticket can be linked to it.
+  bool isDatabaseOrder(String orderId) => _isInitialized && _isUuid(orderId.replaceAll('#', '').trim());
+
+  /// Support needs a Supabase connection and a signed-in account.
+  bool get supportAvailable => _isInitialized && client.auth.currentUser != null;
+
+  void _subscribeSupportRealtime() {
+    if (!_isInitialized || _supportChannel != null) return;
+    try {
+      _supportChannel = client
+          .channel('qb-support')
+          .onPostgresChanges(event: PostgresChangeEvent.insert, schema: 'public', table: 'support_messages',
+              callback: (_) => supportNotifier.value++)
+          .onPostgresChanges(event: PostgresChangeEvent.all, schema: 'public', table: 'support_tickets',
+              callback: (_) => supportNotifier.value++)
+          .subscribe();
+    } catch (e) {
+      debugPrint('[SupabaseService] Support realtime unavailable: $e');
+    }
+  }
+
+  InventoryException _supportError(Object e) {
+    if (e is PostgrestException) {
+      final mapped = _orderError(e);
+      if (mapped != null) return mapped;
+      if (e.code == 'PGRST202' || e.message.contains('Could not find the function')) {
+        return const InventoryException('NOT_READY', 'Support chat is not set up on the server yet.');
+      }
+      return InventoryException('ERROR', e.message);
+    }
+    if (e is StorageException) {
+      return InventoryException('UPLOAD_FAILED', 'The photo could not be uploaded (${e.message}). Use a JPG or PNG under 5 MB.');
+    }
+    if (e is InventoryException) return e;
+    return InventoryException('ERROR', 'Could not reach Quick Basket. Check your connection. ($e)');
+  }
+
+  void _requireSupport() {
+    if (!_isInitialized) throw const InventoryException('OFFLINE', 'Support needs a connection to Quick Basket.');
+    if (client.auth.currentUser == null) {
+      throw const InventoryException('NOT_SIGNED_IN', 'Please sign in to contact support.');
+    }
+  }
+
+  /// Uploads a photo into the signed-in user's own folder of the private
+  /// support bucket and returns its path (to attach to a ticket / message).
+  Future<String> uploadSupportPhoto(Uint8List bytes, String fileName) async {
+    _requireSupport();
+    if (bytes.length > 5 * 1024 * 1024) {
+      throw const InventoryException('UPLOAD_FAILED', 'The photo is larger than 5 MB.');
+    }
+    final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : 'jpg';
+    final type = switch (ext) {
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      'gif' => 'image/gif',
+      _ => 'image/jpeg',
+    };
+    final safeExt = type.split('/').last == 'jpeg' ? 'jpg' : type.split('/').last;
+    final path = '${client.auth.currentUser!.id}/${DateTime.now().millisecondsSinceEpoch}.$safeExt';
+    try {
+      await client.storage
+          .from('support-attachments')
+          .uploadBinary(path, bytes, fileOptions: FileOptions(contentType: type, upsert: false));
+      return path;
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
+  final Map<String, (String, DateTime)> _supportPhotoUrls = {};
+
+  /// Short-lived link to a support photo (the bucket is private).
+  Future<String?> supportPhotoUrl(String path) async {
+    if (!_isInitialized) return null;
+    final cached = _supportPhotoUrls[path];
+    if (cached != null && cached.$2.isAfter(DateTime.now())) return cached.$1;
+    try {
+      final url = await client.storage.from('support-attachments').createSignedUrl(path, 600);
+      _supportPhotoUrls[path] = (url, DateTime.now().add(const Duration(minutes: 9)));
+      return url;
+    } catch (e) {
+      debugPrint('[SupabaseService] Support photo unavailable: $e');
+      return null;
+    }
+  }
+
+  /// Raise a ticket. Throws [InventoryException] with a readable message.
+  Future<SupportTicketCreated> createSupportTicket({
+    required String category,
+    required String message,
+    String? orderId,
+    String? attachmentPath,
+  }) async {
+    _requireSupport();
+    _subscribeSupportRealtime();
+    final cleanOrder = orderId?.replaceAll('#', '').trim();
+    try {
+      final res = await client.rpc('create_support_ticket', params: {
+        'p_category': category,
+        'p_message': message.trim(),
+        'p_order_id': cleanOrder != null && _isUuid(cleanOrder) ? cleanOrder : null,
+        'p_attachment_path': attachmentPath,
+      });
+      supportNotifier.value++;
+      return SupportTicketCreated.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
+  /// Tickets raised by the signed-in customer or rider (empty when offline).
+  Future<List<SupportTicket>> getMySupportTickets() async {
+    if (!supportAvailable) return [];
+    _subscribeSupportRealtime();
+    try {
+      final res = await client.rpc('my_support_tickets');
+      return (res as List).map((j) => SupportTicket.fromJson(Map<String, dynamic>.from(j as Map))).toList();
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading support tickets: $e');
+      return [];
+    }
+  }
+
+  /// Total unread support replies for the signed-in customer or rider.
+  Future<int> getSupportUnreadCount() async {
+    final list = await getMySupportTickets();
+    return list.fold<int>(0, (t, x) => t + x.unread);
+  }
+
+  /// A ticket and its conversation.
+  Future<SupportThread> getSupportThread(String ticketId) async {
+    _requireSupport();
+    _subscribeSupportRealtime();
+    try {
+      final res = await client.rpc('support_ticket_thread', params: {'p_ticket_id': ticketId});
+      return SupportThread.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
+  Future<SupportMessage> sendSupportMessage({
+    required String ticketId,
+    String? body,
+    String? attachmentPath,
+    bool internalNote = false,
+    bool asStaff = false,
+  }) async {
+    _requireSupport();
+    try {
+      final res = await client.rpc('send_support_message', params: {
+        'p_ticket_id': ticketId,
+        'p_body': (body ?? '').trim().isEmpty ? null : body!.trim(),
+        'p_attachment_path': attachmentPath,
+        'p_internal': internalNote,
+        // Admin panel: always reply as Support (needs 20261205000100_support_staff_reply.sql).
+        if (asStaff) 'p_as_staff': true,
+      });
+      supportNotifier.value++;
+      return SupportMessage.fromJson({...Map<String, dynamic>.from(res as Map), 'mine': true});
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
+  Future<void> markSupportTicketRead(String ticketId) async {
+    if (!supportAvailable) return;
+    try {
+      await client.rpc('mark_support_ticket_read', params: {'p_ticket_id': ticketId});
+    } catch (e) {
+      debugPrint('[SupabaseService] Error marking ticket read: $e');
+    }
+  }
+
+  /// Staff queue (every ticket, unread counts for the signed-in staff member).
+  Future<List<SupportTicket>> getAdminSupportQueue() async {
+    _requireSupport();
+    _subscribeSupportRealtime();
+    try {
+      final res = await client.rpc('admin_support_queue');
+      return (res as List).map((j) => SupportTicket.fromJson(Map<String, dynamic>.from(j as Map))).toList();
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
+  /// Staff: change status / priority, take or release a ticket.
+  Future<void> updateSupportTicket(String ticketId, {String? status, String? priority, bool? assignToMe}) async {
+    _requireSupport();
+    try {
+      await client.rpc('update_support_ticket', params: {
+        'p_ticket_id': ticketId,
+        'p_status': status,
+        'p_priority': priority,
+        'p_assign_to_me': assignToMe,
+      });
+      supportNotifier.value++;
+    } catch (e) {
+      throw _supportError(e);
+    }
+  }
+
   /// Change a variant's low-stock threshold (staff only).
   Future<void> setReorderLevel({String? variantId, String? productId, required int level}) async {
     if (!_isInitialized) return;
@@ -3422,7 +3637,9 @@ class SupabaseService {
     required String riderId,
     required String reason,
     String? note,
+    String? category,
   }) async {
+    lastIssueTicketNumber = null;
     final cleanId = orderId.replaceAll('#', '').trim();
     final orderIdx = _localOrders.indexWhere((o) {
       final cleanNum = o.orderNumber.replaceAll('#', '').trim();
@@ -3442,18 +3659,40 @@ class SupabaseService {
     } catch (_) {}
 
     if (_isInitialized && _isUuid(cleanId)) {
-      try {
-        await client.rpc('set_delivery_stage', params: {
-          'p_order_id': cleanId,
-          'p_stage': 'issue_reported',
-          'p_note': message,
-        });
-      } catch (e) {
-        debugPrint('[SupabaseService] Error reporting delivery issue in DB: $e');
+      // Phase 3: flag the order and open a support ticket in one step.
+      var flagged = false;
+      if (category != null) {
+        try {
+          final res = await client.rpc('report_delivery_issue', params: {
+            'p_order_id': cleanId,
+            'p_category': category,
+            'p_note': (note ?? '').trim().isEmpty ? null : note!.trim(),
+          });
+          lastIssueTicketNumber = (res as Map)['ticket_number']?.toString();
+          flagged = true;
+          supportNotifier.value++;
+        } catch (e) {
+          // Support migration not applied yet: fall back to flagging only.
+          debugPrint('[SupabaseService] report_delivery_issue unavailable, flagging only: $e');
+        }
+      }
+      if (!flagged) {
+        try {
+          await client.rpc('set_delivery_stage', params: {
+            'p_order_id': cleanId,
+            'p_stage': 'issue_reported',
+            'p_note': message,
+          });
+        } catch (e) {
+          debugPrint('[SupabaseService] Error reporting delivery issue in DB: $e');
+        }
       }
     }
     return true;
   }
+
+  /// Ticket number opened by the last [reportDeliveryIssue], if any.
+  String? lastIssueTicketNumber;
 
   /// The issue text a rider reported for [orderId], if any.
   Future<String?> getReportedIssue(String orderId) async {

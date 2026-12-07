@@ -26,6 +26,9 @@ ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
 CREATE FUNCTION storage.foldername(name TEXT) RETURNS TEXT[] LANGUAGE sql IMMUTABLE AS
 $$ SELECT string_to_array(name, '/') $$;
 GRANT USAGE ON SCHEMA storage TO anon, authenticated;
+-- As on Supabase: table access is granted, RLS policies decide.
+GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO authenticated;
+GRANT SELECT ON storage.buckets TO anon, authenticated;
 
 CREATE PUBLICATION supabase_realtime;
 

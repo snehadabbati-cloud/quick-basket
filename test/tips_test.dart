@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:quick_basket/core/constants/app_colors.dart';
 import 'package:quick_basket/features/order/payments/razorpay_checkout.dart';
 import 'package:quick_basket/features/order/widgets/tip_rider_card.dart';
+import 'package:quick_basket/features/rider/controllers/rider_session.dart';
 import 'package:quick_basket/features/rider/widgets/tips_ledger_card.dart';
 import 'package:quick_basket/models/order_model.dart';
 import 'package:quick_basket/models/tip_models.dart';
@@ -229,5 +230,25 @@ void main() {
       expect(s.paidTip?.isTest, isTrue);
       expect(s.checkoutTip?.isPaid, isTrue);
     });
+  });
+
+  test('rider earnings count tips paid after delivery, and say which are Test Mode', () {
+    final o = _order().copyWith(tipAmount: 10);
+    final e = EarningsSummary(
+      title: 'Today',
+      deliveries: [o],
+      buckets: const [],
+      highlightIndex: 0,
+      afterDeliveryTips: [
+        EarningsLedgerEntry(
+            id: 'l1', entryType: 'post_delivery_tip', amount: 20, transactionMode: 'test', isRealMoney: false,
+            payoutStatus: 'not_paid_out', createdAt: DateTime.now()),
+      ],
+    );
+    expect(e.checkoutTips, 10);
+    expect(e.tipsAfterDelivery, 20);
+    expect(e.tips, 30);
+    expect(e.testTips, 20);
+    expect(e.total, e.deliveryPay + 30);
   });
 }

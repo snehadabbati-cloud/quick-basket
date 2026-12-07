@@ -3,7 +3,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../shared_widgets/qb_ui.dart';
 
 /// Admin pages reachable from the sidebar.
-enum AdminSection { dashboard, orders, reports, products, categories, inventory, customers, deliveryPartners, reviews, settings }
+enum AdminSection { dashboard, orders, reports, products, categories, inventory, customers, deliveryPartners, reviews, support, settings }
 
 extension AdminSectionInfo on AdminSection {
   String get label {
@@ -26,6 +26,8 @@ extension AdminSectionInfo on AdminSection {
         return 'Delivery Partners';
       case AdminSection.reviews:
         return 'Reviews';
+      case AdminSection.support:
+        return 'Support';
       case AdminSection.settings:
         return 'Settings';
     }
@@ -51,6 +53,8 @@ extension AdminSectionInfo on AdminSection {
         return Icons.delivery_dining_rounded;
       case AdminSection.reviews:
         return Icons.reviews_outlined;
+      case AdminSection.support:
+        return Icons.support_agent_rounded;
       case AdminSection.settings:
         return Icons.settings_outlined;
     }
@@ -66,6 +70,9 @@ class AdminSidebar extends StatelessWidget {
   final VoidCallback? onToggleCollapse;
   final int newOrders;
   final int lowStock;
+
+  /// Unread customer / rider support messages.
+  final int supportUnread;
   final String managerName;
   final String managerEmail;
   final bool storeOpen;
@@ -80,6 +87,7 @@ class AdminSidebar extends StatelessWidget {
     this.onToggleCollapse,
     required this.newOrders,
     required this.lowStock,
+    this.supportUnread = 0,
     required this.managerName,
     required this.managerEmail,
     required this.storeOpen,
@@ -90,7 +98,7 @@ class AdminSidebar extends StatelessWidget {
   static const _groups = [
     ('OVERVIEW', [AdminSection.dashboard, AdminSection.orders, AdminSection.reports]),
     ('CATALOG', [AdminSection.products, AdminSection.categories, AdminSection.inventory]),
-    ('PEOPLE', [AdminSection.customers, AdminSection.deliveryPartners, AdminSection.reviews]),
+    ('PEOPLE', [AdminSection.customers, AdminSection.deliveryPartners, AdminSection.reviews, AdminSection.support]),
     ('SYSTEM', [AdminSection.settings]),
   ];
 
@@ -252,7 +260,9 @@ class AdminSidebar extends StatelessWidget {
         ? (newOrders, AppColors.primary, Colors.white)
         : s == AdminSection.inventory && lowStock > 0
             ? (lowStock, AppColors.accent, AppColors.textPrimary)
-            : null;
+            : s == AdminSection.support && supportUnread > 0
+                ? (supportUnread, AppColors.error, Colors.white)
+                : null;
 
     final tile = Material(
       color: on ? AppColors.primaryLight : Colors.transparent,

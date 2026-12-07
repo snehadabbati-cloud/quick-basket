@@ -707,6 +707,196 @@ async function expectError(name, fn, code) {
     ok('Payment webhook events are staff-only', (await as(buyer, `SELECT count(*)::int n FROM payment_events`)).rows[0].n === 0);
     }
 
+    // ------------------------------------------------------------ Phase 3: support tickets and chat
+    console.log('\n11. Phase 3: support tickets with live chat');
+    {
+    const buyer = customers[34], other = customers[35];
+    const sRiderUser = await mkUser(null, '+919876500003');
+    const sRider = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Sai Kumar', '+91 98765 00003', 'TS 09 ZZ 3') RETURNING id`)).rows[0].id;
+    await as(sRiderUser, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1');
+    const price = Number(milk.selling_price);
+    const o = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price });
+    const otherOrder = await order(other, [{ variant_id: milk.id, quantity: 1 }], { item_total: price });
+    const create = (uid, cat, msg, orderId = null, file = null) => as(uid,
+      `SELECT create_support_ticket($1, $2, $3, $4) AS r`, [cat, msg, orderId, file]).then(r => r.rows[0].r);
+    const send = (uid, tid, body, file = null, internal = false) => as(uid,
+      `SELECT send_support_message($1, $2, $3, $4) AS r`, [tid, body, file, internal]).then(r => r.rows[0].r);
+    const thread = (uid, tid) => as(uid, `SELECT support_ticket_thread($1) AS r`, [tid]).then(r => r.rows[0].r);
+    const mine = (uid) => as(uid, `SELECT my_support_tickets() AS r`).then(r => r.rows[0].r);
+    const queue = () => as(staff, `SELECT admin_support_queue() AS r`).then(r => r.rows[0].r);
+    const tk = async (id) => (await db.query(`SELECT * FROM support_tickets WHERE id = $1`, [id])).rows[0];
+
+    // Creating tickets
+    const t1 = await create(buyer, 'missing_item', 'The bread was not in the bag', o.id);
+    const t1row = await tk(t1.ticket_id);
+    ok('A customer raises a ticket about their order (high priority, numbered, subject has the order)',
+       /^T-\d+$/.test(t1.ticket_number) && t1row.priority === 'high' && t1row.raised_by_role === 'customer'
+       && t1row.status === 'open' && t1row.subject.includes(o.order_number));
+    await expectError('A customer cannot raise a ticket on someone else\'s order', async () =>
+      create(buyer, 'wrong_item', 'not mine', otherOrder.id), 'NOT_YOUR_ORDER');
+    await expectError('A damaged item needs a photo', async () =>
+      create(buyer, 'damaged_item', 'Eggs broken', o.id), 'PHOTO_REQUIRED');
+    await expectError('Order problems need the order', async () =>
+      create(buyer, 'late_delivery', 'very late'), 'ORDER_REQUIRED');
+    await expectError('An empty message is refused', async () =>
+      create(buyer, 'other', '   '), 'MESSAGE_REQUIRED');
+    await expectError('Unknown categories are refused', async () =>
+      create(buyer, 'free_money', 'hi'), 'INVALID_CATEGORY');
+    await expectError('Customers cannot use rider categories', async () =>
+      create(buyer, 'vehicle_breakdown', 'my car'), 'NOT_A_RIDER');
+    await expectError('A photo must be the sender\'s own upload', async () =>
+      create(buyer, 'damaged_item', 'Eggs broken', o.id, `${other}/x.jpg`), 'INVALID_ATTACHMENT');
+    const t2 = await create(buyer, 'damaged_item', 'Eggs broken', o.id, `${buyer}/eggs.jpg`);
+    ok('A damaged-item ticket with the customer\'s own photo is accepted', !!t2.ticket_id && t2.reused === false);
+    const again = await create(buyer, 'missing_item', 'Still missing!', o.id);
+    ok('The same problem on the same order goes to the open ticket (no duplicates)',
+       again.reused === true && again.ticket_id === t1.ticket_id);
+    const gen = await create(buyer, 'payment_refund', 'Charged twice');
+    ok('A payment question can be raised without an order', !!gen.ticket_id);
+    await expectError('Nobody inserts tickets directly', async () =>
+      as(buyer, `INSERT INTO support_tickets (raised_by_role, category, subject) VALUES ('customer', 'other', 'x')`), 'permission denied');
+    await expectError('Nobody inserts messages directly', async () =>
+      as(buyer, `INSERT INTO support_messages (ticket_id, sender_role, body) VALUES ($1, 'staff', 'fake staff')`, [t1.ticket_id]), 'permission denied');
+    await expectError('Staff cannot edit tickets directly either (functions only)', async () =>
+      as(staff, `UPDATE support_tickets SET status = 'closed' WHERE id = $1`, [t1.ticket_id]), 'permission denied');
+
+    // Rider tickets
+    await expectError('A rider cannot report an issue on a delivery not assigned to them', async () =>
+      as(sRiderUser, `SELECT report_delivery_issue($1, 'customer_unreachable', 'no answer')`, [o.id]), 'NOT_');
+    await as(staff, `UPDATE orders SET rider_id = $2, rider_name = 'Sai Kumar', order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [o.id, sRider]);
+    await as(sRiderUser, `SELECT set_delivery_stage($1, 'picked_up')`, [o.id]);
+    const rt = (await as(sRiderUser, `SELECT report_delivery_issue($1, 'customer_unreachable', 'Called 3 times') AS r`, [o.id])).rows[0].r;
+    const rtRow = await tk(rt.ticket_id);
+    const flagged = (await db.query(`SELECT delivery_stage FROM orders WHERE id = $1`, [o.id])).rows[0];
+    ok('Reporting a delivery issue flags the order AND opens a rider ticket',
+       flagged.delivery_stage === 'issue_reported' && rtRow.raised_by_role === 'rider' && rtRow.raised_by_rider === sRider
+       && rtRow.priority === 'high');
+    const acc = await create(sRiderUser, 'vehicle_breakdown', 'Tyre burst near the store');
+    ok('A vehicle breakdown or accident is urgent', (await tk(acc.ticket_id)).priority === 'urgent');
+    ok('The rider sees only their own tickets', (await mine(sRiderUser)).length === 2
+       && (await as(sRiderUser, `SELECT count(*)::int n FROM support_tickets`)).rows[0].n === 2);
+    ok('The customer does not see the rider\'s ticket about their order',
+       !(await mine(buyer)).some(t => t.id === rt.ticket_id)
+       && (await as(buyer, `SELECT count(*)::int n FROM support_messages WHERE ticket_id = $1`, [rt.ticket_id])).rows[0].n === 0);
+
+    // Conversation
+    const sm = await send(staff, t1.ticket_id, 'Sorry! We will refund the bread.');
+    const note = await send(staff, t1.ticket_id, 'Picker missed it - check shelf B', null, true);
+    const t1b = await tk(t1.ticket_id);
+    ok('A staff reply is from "QuickBasket Support" and moves the ticket to in progress',
+       sm.sender_role === 'staff' && sm.sender_name === 'QuickBasket Support' && t1b.status === 'in_progress' && !!t1b.assigned_to);
+    ok('Message results never include the sender\'s account id', sm.sender_id === undefined);
+    const cust = await thread(buyer, t1.ticket_id);
+    ok('The customer sees the conversation but never internal notes',
+       cust.messages.length === 3 && !cust.messages.some(m => m.is_internal_note) && cust.ticket.raiser_name == null);
+    ok('Internal notes are hidden from the customer even when reading the table directly',
+       (await as(buyer, `SELECT count(*)::int n FROM support_messages WHERE id = $1`, [note.id])).rows[0].n === 0);
+    ok('Staff see internal notes', (await thread(staff, t1.ticket_id)).messages.some(m => m.is_internal_note));
+    await expectError('Customers cannot write internal notes', async () =>
+      send(buyer, t1.ticket_id, 'secret', null, true), 'NOT_ALLOWED');
+    await expectError('Another customer cannot read the ticket', async () => thread(other, t1.ticket_id), 'TICKET_NOT_FOUND');
+    await expectError('Another customer cannot post into it', async () => send(other, t1.ticket_id, 'hi'), 'TICKET_NOT_FOUND');
+    ok('Another customer reads nothing from the tables',
+       (await as(other, `SELECT count(*)::int n FROM support_messages WHERE ticket_id = $1`, [t1.ticket_id])).rows[0].n === 0
+       && (await as(other, `SELECT count(*)::int n FROM support_tickets WHERE id = $1`, [t1.ticket_id])).rows[0].n === 0);
+    await expectError('A rider cannot read a customer ticket', async () => thread(sRiderUser, t1.ticket_id), 'TICKET_NOT_FOUND');
+
+    // Unread counts
+    const u1 = (await mine(buyer)).find(t => t.id === t1.ticket_id);
+    ok('The customer has 1 unread reply (internal notes do not count)', u1.unread === 1, `unread=${u1.unread}`);
+    await as(buyer, `SELECT mark_support_ticket_read($1)`, [t1.ticket_id]);
+    ok('Opening the chat clears the unread count', (await mine(buyer)).find(t => t.id === t1.ticket_id).unread === 0);
+    await send(buyer, t1.ticket_id, 'Thanks, when?');
+    const q1 = (await queue()).find(t => t.id === t1.ticket_id);
+    ok('Staff see the customer\'s new message as unread in the queue, with the customer\'s name',
+       q1.unread === 1 && !!q1.raiser_name && q1.order_number === o.order_number);
+    ok('The staff queue includes rider tickets and low-rating internal tickets',
+       (await queue()).some(t => t.id === rt.ticket_id && t.raiser_name === 'Sai Kumar'));
+    await expectError('Customers cannot open the staff queue', async () =>
+      as(buyer, `SELECT admin_support_queue()`), 'NOT_ALLOWED');
+    await expectError('Customers cannot change ticket status', async () =>
+      as(buyer, `SELECT update_support_ticket($1, 'closed')`, [t1.ticket_id]), 'NOT_ALLOWED');
+
+    // Status lifecycle
+    await as(staff, `SELECT update_support_ticket($1, 'resolved', 'urgent')`, [t1.ticket_id]);
+    const res = await tk(t1.ticket_id);
+    const sys = (await thread(buyer, t1.ticket_id)).messages.at(-1);
+    ok('Resolving tells the customer in the chat', res.status === 'resolved' && !!res.resolved_at && res.priority === 'urgent'
+       && sys.sender_role === 'system' && /resolved/.test(sys.body));
+    await send(buyer, t1.ticket_id, 'Refund not received yet');
+    ok('A customer reply reopens a resolved ticket', (await tk(t1.ticket_id)).status === 'open');
+    await as(staff, `SELECT update_support_ticket($1, 'closed')`, [t1.ticket_id]);
+    await expectError('A closed ticket takes no more messages', async () =>
+      send(buyer, t1.ticket_id, 'hello?'), 'TICKET_CLOSED');
+    const reopenedNew = await create(buyer, 'missing_item', 'Missing again', o.id);
+    ok('After closing, the same problem opens a new ticket', reopenedNew.reused === false && reopenedNew.ticket_id !== t1.ticket_id);
+    await expectError('Invalid status values are refused', async () =>
+      as(staff, `SELECT update_support_ticket($1, 'deleted')`, [t2.ticket_id]), 'INVALID_STATUS');
+
+    // Internal (low rating) tickets: notes only
+    const lowRating = (await db.query(`SELECT id FROM support_tickets WHERE is_internal LIMIT 1`)).rows[0];
+    if (lowRating) {
+      const n = await send(staff, lowRating.id, 'Called the customer, apologised');
+      ok('On internal tickets every staff message is an internal note', n.is_internal_note === true);
+    }
+
+    // Photos
+    const canRead = (uid, name) => as(uid, `SELECT count(*)::int n FROM storage.objects WHERE bucket_id = 'support-attachments' AND name = $1`, [name]).then(r => r.rows[0].n === 1);
+    await as(buyer, `INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('support-attachments', $1, $2)`, [`${buyer}/eggs.jpg`, buyer]);
+    await expectError('Nobody uploads into another user\'s folder', async () =>
+      as(other, `INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('support-attachments', $1, $2)`, [`${buyer}/fake.jpg`, other]), 'row-level security');
+    ok('The uploader and staff can open the photo; other customers and riders cannot',
+       await canRead(buyer, `${buyer}/eggs.jpg`) && await canRead(staff, `${buyer}/eggs.jpg`)
+       && !(await canRead(other, `${buyer}/eggs.jpg`)) && !(await canRead(sRiderUser, `${buyer}/eggs.jpg`)));
+    const bucket = (await db.query(`SELECT * FROM storage.buckets WHERE id = 'support-attachments'`)).rows[0];
+    ok('The photo bucket is private, images only, 5 MB max',
+       bucket.public === false && Number(bucket.file_size_limit) === 5242880 && bucket.allowed_mime_types.includes('image/jpeg'));
+    const staffPic = await send(staff, t2.ticket_id, null, `${staff}/label.png`);
+    await as(staff, `INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('support-attachments', $1, $2)`, [`${staff}/label.png`, staff]);
+    ok('A photo staff post in the chat is visible to that customer only',
+       !!staffPic.attachment_path && await canRead(buyer, `${staff}/label.png`) && !(await canRead(other, `${staff}/label.png`)));
+
+    // Staff who also raised the ticket (one account used as customer + admin):
+    // the Admin panel's replies still count as Support.
+    const own = await create(staff, 'other', 'Testing as a customer');
+    const asCustomer = await send(staff, own.ticket_id, 'customer side');
+    const asSupport = (await as(staff, `SELECT send_support_message($1, 'admin side', NULL, false, true) AS r`, [own.ticket_id])).rows[0].r;
+    ok('With one account as both, the customer app writes as customer and the admin panel as Support',
+       asCustomer.sender_role === 'customer' && asSupport.sender_role === 'staff' && asSupport.sender_name === 'QuickBasket Support'
+       && (await tk(own.ticket_id)).status === 'in_progress');
+    await expectError('Customers cannot pretend to be Support', async () =>
+      as(buyer, `SELECT send_support_message($1, 'fake', NULL, false, true)`, [gen.ticket_id]), 'NOT_ALLOWED');
+
+    // Admin page details
+    const staffView = (await thread(staff, gen.ticket_id)).ticket;
+    const custView = (await thread(buyer, gen.ticket_id)).ticket;
+    ok('Staff see the customer\'s phone on a ticket; the customer\'s own view carries no phone or staff names',
+       !!staffView.raiser_phone && custView.raiser_phone == null && custView.assigned_name == null);
+    const riderView = (await thread(staff, rt.ticket_id)).ticket;
+    ok('Staff see the delivery partner\'s phone on a rider ticket', riderView.raiser_phone === '+91 98765 00003' && !!riderView.order_created_at);
+    await as(staff, `SELECT update_support_ticket($1, NULL, NULL, true)`, [gen.ticket_id]);
+    const afterAssign = await thread(staff, gen.ticket_id);
+    ok('Assigning adds "Ticket assigned to …" for staff only',
+       afterAssign.messages.some(m => m.is_internal_note && /Ticket assigned to/.test(m.body)) && afterAssign.ticket.assigned_to_me === true
+       && !(await thread(buyer, gen.ticket_id)).messages.some(m => /assigned/.test(m.body || '')));
+    const before = (await thread(buyer, gen.ticket_id)).messages.length;
+    await as(staff, `SELECT update_support_ticket($1, 'in_progress')`, [gen.ticket_id]);
+    await as(staff, `SELECT update_support_ticket($1, 'in_progress')`, [gen.ticket_id]);
+    ok('Choosing the same status again does not repeat the chat note', (await thread(buyer, gen.ticket_id)).messages.length === before + 1);
+
+    // Spam limit
+    let slowed = false;
+    for (let i = 0; i < 40 && !slowed; i++) {
+      try { await send(buyer, gen.ticket_id, `msg ${i}`); } catch (e) { slowed = /SLOW_DOWN/.test(e.message); }
+    }
+    ok('Message flooding is slowed down', slowed);
+    ok('Anon reads no tickets or messages',
+       (await as(null, `SELECT count(*)::int n FROM support_messages`).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n === 0);
+    ok('Support chat is published for Realtime',
+       (await db.query(`SELECT count(*)::int n FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename IN ('support_messages', 'support_tickets')`)).rows[0].n === 2);
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT

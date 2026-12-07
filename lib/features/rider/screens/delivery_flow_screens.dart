@@ -1404,6 +1404,11 @@ class DeliveryIssueScreen extends StatefulWidget {
   static const int otpLocked = 3;
   static const int missingItems = 4;
 
+  /// Support ticket category for each entry of [issues] (same order).
+  static const issueCategories = [
+    'customer_unreachable', 'wrong_address', 'customer_refused', 'otp_problem', 'items_problem', 'vehicle_breakdown',
+  ];
+
   static const issues = [
     (Icons.phone_disabled_rounded, 'Customer not reachable', 'Called several times, no answer'),
     (Icons.wrong_location_outlined, 'Wrong / incomplete address', 'Unable to locate the address'),
@@ -1431,10 +1436,15 @@ class _DeliveryIssueScreenState extends State<DeliveryIssueScreen> {
   Future<void> _submit(OrderModel o) async {
     setState(() => _busy = true);
     await _guard(context, () async {
-      await RiderSession().reportIssue(o, DeliveryIssueScreen.issues[_sel!].$2, _note.text);
+      final ticket = await RiderSession().reportIssue(o, DeliveryIssueScreen.issues[_sel!].$2, _note.text,
+          category: DeliveryIssueScreen.issueCategories[_sel!]);
       if (!mounted) return;
       _home(context);
-      riderToast(context, 'Issue reported. The store team has been notified.');
+      riderToast(
+          context,
+          ticket == null
+              ? 'Issue reported. The store team has been notified.'
+              : 'Issue reported (ticket $ticket). Follow replies in Profile → Help & support.');
     });
     if (mounted) setState(() => _busy = false);
   }

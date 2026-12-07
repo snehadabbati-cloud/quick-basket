@@ -163,6 +163,19 @@ class InventoryException implements Exception {
         return const InventoryException('TIP_WINDOW_CLOSED', 'Tips can be added within 48 hours of delivery.');
       case 'TIP_ALREADY_PAID':
         return const InventoryException('TIP_ALREADY_PAID', 'You have already tipped for this order.');
+      // Support tickets (Phase 3)
+      case 'INVALID_CATEGORY':
+        return const InventoryException('INVALID_CATEGORY', 'Choose what the problem is about.');
+      case 'MESSAGE_REQUIRED':
+        return const InventoryException('MESSAGE_REQUIRED', 'Write a message or add a photo.');
+      case 'MESSAGE_TOO_LONG':
+        return const InventoryException('MESSAGE_TOO_LONG', 'Keep the message under 2000 characters.');
+      case 'TICKET_NOT_FOUND':
+        return const InventoryException('TICKET_NOT_FOUND', 'This ticket could not be found.');
+      case 'NOT_SIGNED_IN':
+        return const InventoryException('NOT_SIGNED_IN', 'Please sign in to contact support.');
+      case 'NOT_ALLOWED':
+        return InventoryException(code, details ?? 'You are not allowed to do that.');
       case 'RIDER_ALREADY_LINKED':
         return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
@@ -180,6 +193,9 @@ class InventoryException implements Exception {
     'REVIEW_NOT_ALLOWED', 'REVIEW_WINDOW_CLOSED', 'REVIEW_LOCKED', 'INVALID_RATING', 'INVALID_TAG',
     'NOT_IN_ORDER', 'REASON_REQUIRED', 'UNKNOWN_REVIEW', 'INVALID_KIND',
     'INVALID_TIP', 'TIP_WINDOW_CLOSED', 'TIP_ALREADY_PAID', 'TIP_NOT_ALLOWED', 'TIP_PAYMENT_PENDING',
+    'INVALID_CATEGORY', 'MESSAGE_REQUIRED', 'MESSAGE_TOO_LONG', 'PHOTO_REQUIRED', 'ORDER_REQUIRED',
+    'INVALID_ATTACHMENT', 'TOO_MANY_TICKETS', 'TICKET_NOT_FOUND', 'TICKET_CLOSED', 'NOT_ALLOWED', 'SLOW_DOWN',
+    'INVALID_PRIORITY', 'NOT_SIGNED_IN',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());
