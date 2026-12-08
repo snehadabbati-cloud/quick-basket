@@ -3,7 +3,10 @@ import 'package:flutter/material.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
+import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
+import '../../order_chat/order_chat_widgets.dart';
+import '../../order_chat/private_contact_sheet.dart';
 import '../controllers/rider_session.dart';
 import '../widgets/rider_helpers.dart';
 import '../widgets/rider_ui.dart';
@@ -18,6 +21,37 @@ void openDeliveryStage(BuildContext context, OrderModel order) {
     _ => CustomerDeliveryScreen(orderId: order.id),
   };
   Navigator.of(context).push(riderRoute(page));
+}
+
+/// Phase 5: the rider never sees or dials the customer's number. "Call"
+/// offers the in-app chat, the store's support line, or "Customer not
+/// responding" (alerts the store, which calls the customer).
+Future<void> contactCustomer(BuildContext context, OrderModel o) async {
+  final choice = await showPrivateContactSheet(
+    context,
+    otherLabel: 'customer',
+    canChat: SupabaseService().isDatabaseOrder(o.id),
+    offerNotResponding: true,
+  );
+  if (!context.mounted || choice == null) return;
+  switch (choice) {
+    case 'chat':
+      await openOrderChat(context, orderId: o.id, title: 'Customer');
+    case 'store':
+      await RiderIntents.callStore(context);
+    case 'not_responding':
+      try {
+        final ticket = await RiderSession().reportIssue(o, 'Customer not responding',
+            'Customer not answering chat. Please call them.', category: 'customer_unreachable');
+        if (context.mounted) {
+          riderToast(context, ticket != null
+              ? 'Store alerted ($ticket). They will call the customer. Wait at the location.'
+              : 'Store alerted. They will call the customer.');
+        }
+      } catch (e) {
+        if (context.mounted) riderToast(context, '$e');
+      }
+  }
 }
 
 void _replace(BuildContext context, Widget page) => Navigator.of(context).pushReplacement(riderRoute(page));
@@ -926,11 +960,19 @@ class CustomerDeliveryScreen extends StatelessWidget {
                             RRoundAction(
                               icon: Icons.call_rounded,
                               label: 'Call',
-                              onTap: () => c.phone != null
-                                  ? RiderIntents.call(context, c.phone)
-                                  : RiderIntents.callStore(context),
+                              onTap: () => contactCustomer(context, o),
                             ),
-                            RRoundAction(icon: Icons.sms_outlined, label: 'Message', onTap: () => RiderIntents.sms(context, c.phone)),
+                            // Phase 4: in-app chat (no phone numbers exchanged) for online orders.
+                            if (SupabaseService().isDatabaseOrder(o.id))
+                              OrderChatButton(
+                                orderId: o.id,
+                                title: c.name,
+                                builder: (context, onTap, unread) => RRoundAction(
+                                  icon: Icons.chat_bubble_outline_rounded,
+                                  label: unread > 0 ? 'Chat ($unread)' : 'Chat',
+                                  onTap: onTap,
+                                ),
+                              ),
                             RRoundAction(
                               icon: Icons.navigation_rounded,
                               label: 'Navigate',
@@ -938,10 +980,9 @@ class CustomerDeliveryScreen extends StatelessWidget {
                             ),
                           ],
                         ),
-                        if (c.phone == null)
-                          const Padding(
+                        const Padding(
                             padding: EdgeInsets.only(top: 6),
-                            child: Text('Customer number isn\'t shared — calls go to store support.',
+                            child: Text('Phone numbers stay private. Chat with the customer or call the store.',
                                 textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
                           ),
                         const Divider(height: 24),
@@ -1081,12 +1122,7 @@ class MapNavigationScreen extends StatelessWidget {
                           RRoundAction(
                             icon: Icons.call_rounded,
                             label: toStore ? 'Store' : 'Call',
-                            onTap: () async {
-                              if (toStore) return RiderIntents.callStore(context);
-                              final c = await CustomerContact.load(o);
-                              if (!context.mounted) return;
-                              c.phone != null ? RiderIntents.call(context, c.phone) : RiderIntents.callStore(context);
-                            },
+                            onTap: () => toStore ? RiderIntents.callStore(context) : contactCustomer(context, o),
                           ),
                         ],
                       ),

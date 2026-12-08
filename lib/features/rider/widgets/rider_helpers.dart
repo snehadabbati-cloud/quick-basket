@@ -89,15 +89,15 @@ class RiderFormat {
 
 /// Customer contact for an order. Orders don't store the customer's name or
 /// phone, so this reads the customer's profile when available.
+/// The customer's display name for the rider. Phase 5: never their phone.
 class CustomerContact {
   final String name;
-  final String? phone;
-  const CustomerContact(this.name, this.phone);
+  const CustomerContact(this.name);
 
   static final Map<String, CustomerContact> _cache = {};
 
   static CustomerContact fallback(OrderModel o) =>
-      CustomerContact('Customer · ${o.address?.type ?? 'Home'}', null);
+      CustomerContact('Customer · ${o.address?.type ?? 'Home'}');
 
   static Future<CustomerContact> load(OrderModel o) async {
     final cached = _cache[o.userId];
@@ -105,11 +105,9 @@ class CustomerContact {
     var contact = fallback(o);
     try {
       final profile = await SupabaseService().getProfile(o.userId);
-      final name = (profile?['full_name'] as String?)?.trim();
-      final phone = (profile?['phone_number'] as String?)?.trim();
-      if ((name != null && name.isNotEmpty) || (phone != null && phone.isNotEmpty)) {
-        contact = CustomerContact(name?.isNotEmpty == true ? name! : contact.name, phone?.isNotEmpty == true ? phone : null);
-      }
+      // First name only.
+      final name = (profile?['full_name'] as String?)?.trim().split(' ').first;
+      if (name != null && name.isNotEmpty) contact = CustomerContact(name);
     } catch (_) {}
     _cache[o.userId] = contact;
     return contact;
@@ -128,15 +126,6 @@ class RiderIntents {
     final uri = Uri(scheme: 'tel', path: phone.replaceAll(RegExp(r'[^\d+]'), ''));
     final ok = await _launch(uri);
     if (!ok && context.mounted) riderToast(context, 'Couldn\'t start a call to $phone');
-  }
-
-  static Future<void> sms(BuildContext context, String? phone) async {
-    if (phone == null || phone.trim().isEmpty) {
-      riderToast(context, 'Customer phone not available — contact the store.');
-      return;
-    }
-    final ok = await _launch(Uri(scheme: 'sms', path: phone.replaceAll(RegExp(r'[^\d+]'), '')));
-    if (!ok && context.mounted) riderToast(context, 'Couldn\'t open messages');
   }
 
   static Future<void> callStore(BuildContext context) => call(

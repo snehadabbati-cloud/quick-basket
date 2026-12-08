@@ -4,6 +4,7 @@ import '../../../models/order_model.dart';
 import '../../../services/supabase_service.dart';
 import 'admin_orders_logic.dart';
 import 'assign_rider_dialog.dart';
+import '../../order_chat/order_chat_widgets.dart';
 
 /// Professional Dark Store Order Fulfillment & Fast-Picking Dialog
 class AdminOrderDetailsDialog extends StatefulWidget {
@@ -39,6 +40,13 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
   late Set<String> _pickedItemIds;
   bool _isUpdating = false;
   late OrderModel _order;
+
+  String? _riderPhone() {
+    for (final r in SupabaseService().localRiders) {
+      if (r.id == _order.riderId) return r.phone;
+    }
+    return _order.riderPhone;
+  }
 
   @override
   void initState() {
@@ -223,6 +231,27 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
 
                     // Delivery Partner Assignment Card
                     _buildDeliveryPartnerCard(),
+
+                    // Phase 4: read-only customer <-> rider chat, for disputes.
+                    if (SupabaseService().isDatabaseOrder(_order.id) && SupabaseService().supportAvailable)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            border: Border.all(color: const Color(0xFFE2E8E5)),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: ExpansionTile(
+                            shape: const Border(),
+                            leading: const Icon(Icons.forum_outlined, size: 20, color: Color(0xFF064E26)),
+                            title: const Text('Customer & rider chat',
+                                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                            subtitle: const Text('Read-only. Staff cannot write here.', style: TextStyle(fontSize: 12)),
+                            childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                            children: [OrderChatTranscript(orderId: _order.id)],
+                          ),
+                        ),
+                      ),
 
                     const SizedBox(height: 16),
 
@@ -644,7 +673,8 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${_order.riderPhone ?? ""} · ${_order.riderVehicleNumber ?? ""}',
+                        // Staff only: the number comes from the rider list, not the order.
+                        [_riderPhone(), _order.riderVehicleNumber].whereType<String>().where((x) => x.isNotEmpty).join(' · '),
                         style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
                       ),
                     ],

@@ -17,6 +17,7 @@ import '../models/inventory_models.dart';
 import '../models/review_models.dart';
 import '../models/tip_models.dart';
 import '../models/support_models.dart';
+import '../models/order_chat_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -2719,6 +2720,92 @@ class SupabaseService {
     }
   }
 
+  // ==========================================
+  // RIDER <-> CUSTOMER CHAT (Phase 4; rules enforced in
+  // supabase/migrations/20261208000000_order_chat.sql)
+  // ==========================================
+
+  /// Fires when a chat message the signed-in user can see arrives (Realtime
+  /// applies row-level security, so only the customer, the assigned rider and
+  /// staff receive an order's messages).
+  final ValueNotifier<int> orderChatNotifier = ValueNotifier<int>(0);
+  RealtimeChannel? _orderChatChannel;
+
+  void _subscribeOrderChatRealtime() {
+    if (!_isInitialized || _orderChatChannel != null) return;
+    try {
+      _orderChatChannel = client
+          .channel('qb-order-chat')
+          .onPostgresChanges(event: PostgresChangeEvent.insert, schema: 'public', table: 'order_chat_messages',
+              callback: (_) => orderChatNotifier.value++)
+          .subscribe();
+    } catch (e) {
+      debugPrint('[SupabaseService] Order chat realtime unavailable: $e');
+    }
+  }
+
+  InventoryException _orderChatError(Object e) {
+    if (e is PostgrestException && (e.code == 'PGRST202' || e.message.contains('Could not find the function'))) {
+      return const InventoryException('NOT_READY', 'Chat is not set up on the server yet.');
+    }
+    final err = _supportError(e);
+    if (err.code == 'NOT_SIGNED_IN') return const InventoryException('NOT_SIGNED_IN', 'Please sign in to chat.');
+    return err;
+  }
+
+  /// Chat for one order. Only orders stored in Supabase have a chat.
+  Future<OrderChat> getOrderChat(String orderId) async {
+    _requireSupport();
+    final id = orderId.replaceAll('#', '').trim();
+    if (!_isUuid(id)) {
+      throw const InventoryException('NOT_READY', 'Chat is only available for orders placed online.');
+    }
+    _subscribeOrderChatRealtime();
+    try {
+      final res = await client.rpc('order_chat', params: {'p_order_id': id});
+      return OrderChat.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      throw _orderChatError(e);
+    }
+  }
+
+  Future<OrderChatMessage> sendOrderChat(String orderId, String body) async {
+    _requireSupport();
+    try {
+      final res = await client.rpc('send_order_chat', params: {
+        'p_order_id': orderId.replaceAll('#', '').trim(),
+        'p_body': body.trim(),
+      });
+      orderChatNotifier.value++;
+      return OrderChatMessage.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      throw _orderChatError(e);
+    }
+  }
+
+  Future<void> markOrderChatRead(String orderId) async {
+    if (!supportAvailable) return;
+    try {
+      await client.rpc('mark_order_chat_read', params: {'p_order_id': orderId.replaceAll('#', '').trim()});
+    } catch (e) {
+      debugPrint('[SupabaseService] Error marking chat read: $e');
+    }
+  }
+
+  /// Active deliveries with unread chat messages for the signed-in customer
+  /// or rider. Empty when signed out or the chat migration isn't applied.
+  Future<List<OrderChatUnread>> getMyOrderChatUnread() async {
+    if (!supportAvailable) return const [];
+    _subscribeOrderChatRealtime();
+    try {
+      final res = await client.rpc('my_order_chat_unread');
+      return [for (final j in (res as List)) OrderChatUnread.fromJson(Map<String, dynamic>.from(j as Map))];
+    } catch (e) {
+      debugPrint('[SupabaseService] Chat unread unavailable: $e');
+      return const [];
+    }
+  }
+
   /// Change a variant's low-stock threshold (staff only).
   Future<void> setReorderLevel({String? variantId, String? productId, required int level}) async {
     if (!_isInitialized) return;
@@ -3194,7 +3281,7 @@ class SupabaseService {
         status: OrderStatus.partnerAssigned,
         riderId: rider.id,
         riderName: rider.name,
-        riderPhone: rider.phone,
+        // Phase 5: never kept on the order (customers read their orders).
         riderVehicleNumber: rider.vehicleNumber,
         deliveryStage: 'assigned',
         assignedAt: now,

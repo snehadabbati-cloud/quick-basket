@@ -1508,11 +1508,15 @@ void main() {
     expect(find.textContaining('TS 07 KL 9988'), findsOneWidget);
     expect(find.text('Partner Kiran Varma assigned'), findsOneWidget);
 
-    // 4. Test Call Delivery Partner button
-    await tester.tap(find.byTooltip('Call delivery partner'));
-    await tester.pump();
+    // 4. Phase 5: "Call" never reveals the rider's number; it offers chat or the store.
+    await tester.tap(find.byTooltip('Contact delivery partner'));
+    await tester.pumpAndSettle();
 
-    expect(find.textContaining('Calling delivery partner Kiran Varma (+91 98765 11223)...'), findsOneWidget);
+    expect(find.text('Contact delivery partner'), findsOneWidget);
+    expect(find.text('Chat with delivery partner'), findsOneWidget);
+    expect(find.text('Call QuickBasket support'), findsOneWidget);
+    expect(find.textContaining('98765'), findsNothing);
+    expect(find.textContaining('11223'), findsNothing);
 
     // Clean up timers
     await tester.pumpWidget(const SizedBox());

@@ -11,6 +11,7 @@ import 'earnings_screens.dart';
 import 'orders_screens.dart';
 import 'profile_screens.dart';
 import 'rider_login_screen.dart';
+import '../../order_chat/order_chat_widgets.dart';
 
 /// Main rider app shell: Home · Orders · Earnings · Profile.
 /// Owns live sync and pops up new delivery requests as they arrive.
@@ -662,6 +663,7 @@ class _RiderNotificationsScreenState extends State<RiderNotificationsScreen> {
                       'tip' => (Icons.volunteer_activism_rounded, AppColors.primaryLight, AppColors.primaryDeep),
                       'rating' => (Icons.star_rounded, const Color(0xFFFFF4D1), const Color(0xFFB07D00)),
                       'support' => (Icons.support_agent_rounded, AppColors.infoLight, AppColors.info),
+                      'chat' => (Icons.chat_bubble_outline_rounded, AppColors.primaryLight, AppColors.primaryDeep),
                       _ => (Icons.delivery_dining_rounded, AppColors.infoLight, AppColors.info),
                     };
                     final unread = i < _unreadCount;
@@ -669,7 +671,9 @@ class _RiderNotificationsScreenState extends State<RiderNotificationsScreen> {
                     return RCard(
                       color: unread ? AppColors.primaryTint : Colors.white,
                       padding: const EdgeInsets.all(14),
-                      onTap: order == null
+                      onTap: n.kind == 'chat' && n.orderId != null
+                          ? () => openOrderChat(context, orderId: n.orderId!, title: 'Customer')
+                          : order == null
                           ? null
                           : () => order.status == OrderStatus.delivered || order.status == OrderStatus.cancelled
                               ? Navigator.of(context).push(riderRoute(RiderOrderHistoryDetailScreen(orderId: order.id)))

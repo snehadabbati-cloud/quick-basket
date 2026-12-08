@@ -648,17 +648,18 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (e) {
       if (mounted) {
         setState(() => _isPlacingOrder = false);
-        _showCartSnackBar('Order error: $e');
+        // Long enough to read why the order was refused.
+        _showCartSnackBar('Order not placed: $e', seconds: 6);
       }
     }
   }
 
-  void _showCartSnackBar(String message) {
+  void _showCartSnackBar(String message, {int seconds = 1}) {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        duration: const Duration(seconds: 1),
+        duration: Duration(seconds: seconds),
         behavior: SnackBarBehavior.floating,
         width: Responsive.isDesktop(context) ? 420 : null,
         backgroundColor: AppColors.textPrimary,

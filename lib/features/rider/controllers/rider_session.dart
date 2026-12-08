@@ -87,7 +87,7 @@ class RiderNotification {
   final String title;
   final String body;
   final DateTime time;
-  final String kind; // 'request' | 'delivered' | 'cancelled' | 'cash'
+  final String kind; // 'request' | 'delivered' | 'cancelled' | 'cash' | 'tip' | 'rating' | 'support' | 'chat'
   final String? orderId;
   const RiderNotification(this.title, this.body, this.time, this.kind, {this.orderId});
 }
@@ -153,6 +153,10 @@ class RiderSession extends ChangeNotifier {
 
   /// Unread replies from the support team (Profile → Help & support).
   final ValueNotifier<int> supportUnread = ValueNotifier<int>(0);
+
+  /// Unread customer chat messages on active deliveries (Phase 4).
+  final ValueNotifier<int> chatUnread = ValueNotifier<int>(0);
+  List<RiderNotification> _chatNotes = const [];
 
   SupabaseService get _svc => SupabaseService();
 
@@ -365,6 +369,7 @@ class RiderSession extends ChangeNotifier {
     if (_syncUsers == 1) {
       _svc.ordersNotifier.addListener(_onExternalChange);
       _svc.ridersNotifier.addListener(_onExternalChange);
+      _svc.orderChatNotifier.addListener(_onChatChange);
       _poll = Timer.periodic(pollInterval, (_) => refresh());
     }
   }
@@ -377,10 +382,37 @@ class RiderSession extends ChangeNotifier {
       _poll = null;
       _svc.ordersNotifier.removeListener(_onExternalChange);
       _svc.ridersNotifier.removeListener(_onExternalChange);
+      _svc.orderChatNotifier.removeListener(_onChatChange);
     }
   }
 
   void _onExternalChange() => refresh();
+
+  /// A chat message arrived (Realtime): update badges and notifications now.
+  Future<void> _onChatChange() async {
+    if (_rider == null) return;
+    final before = chatUnread.value;
+    await _refreshChat();
+    if (chatUnread.value != before) notifyListeners();
+  }
+
+  Future<void> _refreshChat() async {
+    if (!_svc.supportAvailable) return;
+    try {
+      final list = await _svc.getMyOrderChatUnread();
+      _chatNotes = [
+        for (final u in list)
+          RiderNotification(
+            'Customer message${u.unread > 1 ? 's (${u.unread})' : ''} · ${u.orderNumber ?? 'Order'}',
+            u.lastMessage ?? 'New message',
+            u.lastAt,
+            'chat',
+            orderId: u.orderId,
+          ),
+      ];
+      chatUnread.value = list.fold<int>(0, (n, u) => n + u.unread);
+    } catch (_) {}
+  }
 
   /// Pulls the latest rider + orders. Notifies only when something changed.
   Future<void> refresh({bool force = false}) async {
@@ -425,7 +457,7 @@ class RiderSession extends ChangeNotifier {
 
       if (_rider?.id != current.id) return; // logged out meanwhile
       await _refreshExtras(rider.id, force: force);
-      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}:${_afterDeliveryTips.length}|r${_ratingNotes.length}|s${supportUnread.value}';
+      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}:${_afterDeliveryTips.length}|r${_ratingNotes.length}|s${supportUnread.value}|c${chatUnread.value}';
       _rider = rider;
       _orders = orders;
       if (force || sig != _signature) {
@@ -618,6 +650,7 @@ class RiderSession extends ChangeNotifier {
     list.addAll(_tipNotes);
     list.addAll(_ratingNotes);
     list.addAll(_supportNotes);
+    list.addAll(_chatNotes);
     list.sort((a, b) => b.time.compareTo(a.time));
     return list;
   }
@@ -654,6 +687,7 @@ class RiderSession extends ChangeNotifier {
         ];
         supportUnread.value = tickets.fold<int>(0, (n, t) => n + t.unread);
       }
+      await _refreshChat();
     } catch (_) {}
   }
 
@@ -826,7 +860,10 @@ class RiderSession extends ChangeNotifier {
     if (_syncUsers > 0) {
       _svc.ordersNotifier.removeListener(_onExternalChange);
       _svc.ridersNotifier.removeListener(_onExternalChange);
+      _svc.orderChatNotifier.removeListener(_onChatChange);
     }
+    _chatNotes = const [];
+    chatUnread.value = 0;
     _syncUsers = 0;
     _rider = null;
     _orders = const [];

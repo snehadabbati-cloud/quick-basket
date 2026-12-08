@@ -8,6 +8,8 @@ import '../widgets/order_card.dart';
 import '../widgets/rate_order_sheet.dart';
 import '../widgets/tip_rider_card.dart';
 import '../../support/support_widgets.dart';
+import '../../order_chat/order_chat_widgets.dart';
+import '../../order_chat/private_contact_sheet.dart';
 
 /// Live order tracking (PRD 4.10)
 ///
@@ -286,15 +288,22 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     ];
   }
 
-  void _callRider() {
-    final name = _activeOrder.riderName ?? 'Delivery Partner';
-    final phone = _activeOrder.riderPhone ?? '+91 98765 43210';
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Calling delivery partner $name ($phone)...'),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+  /// Phase 5: the rider's number is never shown. Chat, or call the store.
+  Future<void> _callRider() async {
+    final canChat = SupabaseService().isDatabaseOrder(_activeOrder.id);
+    final choice = await showPrivateContactSheet(context, otherLabel: 'delivery partner', canChat: canChat);
+    if (!mounted || choice == null) return;
+    if (choice == 'chat') {
+      await openOrderChat(context, orderId: _activeOrder.id, title: _activeOrder.riderName);
+    } else if (choice == 'store') {
+      final ok = await callStoreSupport();
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Could not start the call. Use chat or Help instead.'),
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+    }
   }
 
   /// Real support ticket + chat (Phase 3).
@@ -564,12 +573,31 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
               ],
             ),
           ),
+          if (hasRider && SupabaseService().isDatabaseOrder(_activeOrder.id)) ...[
+            OrderChatButton(
+              orderId: _activeOrder.id,
+              title: riderName,
+              builder: (context, onTap, unread) => Material(
+                color: AppColors.primaryLight,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  tooltip: 'Chat with delivery partner',
+                  onPressed: onTap,
+                  icon: OrderChatBadge(
+                    count: unread,
+                    child: const Icon(Icons.chat_bubble_outline_rounded, color: AppColors.primary),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           if (hasRider)
             Material(
               color: AppColors.primaryLight,
               shape: const CircleBorder(),
               child: IconButton(
-                tooltip: 'Call delivery partner',
+                tooltip: 'Contact delivery partner',
                 onPressed: _callRider,
                 icon: const Icon(Icons.call_outlined, color: AppColors.primary),
               ),

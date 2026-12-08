@@ -169,13 +169,16 @@ class InventoryException implements Exception {
       case 'MESSAGE_REQUIRED':
         return const InventoryException('MESSAGE_REQUIRED', 'Write a message or add a photo.');
       case 'MESSAGE_TOO_LONG':
-        return const InventoryException('MESSAGE_TOO_LONG', 'Keep the message under 2000 characters.');
+        return InventoryException(code, details ?? 'Keep the message under 2000 characters.');
       case 'TICKET_NOT_FOUND':
         return const InventoryException('TICKET_NOT_FOUND', 'This ticket could not be found.');
       case 'NOT_SIGNED_IN':
         return const InventoryException('NOT_SIGNED_IN', 'Please sign in to contact support.');
       case 'NOT_ALLOWED':
         return InventoryException(code, details ?? 'You are not allowed to do that.');
+      // Rider <-> customer chat (Phase 4)
+      case 'CHAT_CLOSED':
+        return InventoryException(code, details ?? 'This chat is closed.');
       case 'RIDER_ALREADY_LINKED':
         return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
@@ -195,7 +198,7 @@ class InventoryException implements Exception {
     'INVALID_TIP', 'TIP_WINDOW_CLOSED', 'TIP_ALREADY_PAID', 'TIP_NOT_ALLOWED', 'TIP_PAYMENT_PENDING',
     'INVALID_CATEGORY', 'MESSAGE_REQUIRED', 'MESSAGE_TOO_LONG', 'PHOTO_REQUIRED', 'ORDER_REQUIRED',
     'INVALID_ATTACHMENT', 'TOO_MANY_TICKETS', 'TICKET_NOT_FOUND', 'TICKET_CLOSED', 'NOT_ALLOWED', 'SLOW_DOWN',
-    'INVALID_PRIORITY', 'NOT_SIGNED_IN',
+    'INVALID_PRIORITY', 'NOT_SIGNED_IN', 'CHAT_CLOSED',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

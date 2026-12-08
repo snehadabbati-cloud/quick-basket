@@ -97,12 +97,17 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           : list.where((t) => !_seenTicketIds!.contains(t.id) && t.raisedByRole != 'system').toList();
       setState(() {
         _supportQueue = list;
-        _supportUnread = list.fold<int>(0, (t, x) => t + x.unread);
+        _supportUnread = _needsAttention(list).length;
         _seenTicketIds = {...?_seenTicketIds, ...ids};
       });
+      // Already on the Support page: the new ticket shows in the list there.
+      if (_section == AdminSection.support) return;
       for (final t in fresh.take(3)) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           duration: const Duration(seconds: 8),
+          // With an action, Flutter keeps the toast until tapped; close it by itself.
+          persist: false,
+          showCloseIcon: true,
           content: Text('New support ticket ${t.number} · ${SupportCategory.labelFor(t.category)}'
               '${t.raiserName != null ? ' from ${t.raiserName}' : ''}'),
           action: SnackBarAction(label: 'Open', onPressed: () => _openSupportTicket(t.id)),
@@ -115,7 +120,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     }
   }
 
+  /// Tickets staff should look at: unread messages from the customer or
+  /// rider, or a new ticket nobody has picked up yet (counted even when the
+  /// ticket was raised from the same account, e.g. while testing).
+  List<SupportTicket> _needsAttention(List<SupportTicket> list) => list
+      .where((t) => t.unread > 0 || (t.status == 'open' && t.assignedName == null && t.raisedByRole != 'system'))
+      .toList();
+
   void _openSupportTicket(String? ticketId) {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     setState(() {
       _supportFocus = ticketId;
       _section = AdminSection.support;
@@ -339,7 +352,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       .length;
 
   void _select(AdminSection s) {
-    if (s == AdminSection.support) _supportFocus = null;
+    if (s == AdminSection.support) {
+      _supportFocus = null;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    }
     setState(() => _section = s);
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) Navigator.pop(context);
   }
@@ -495,7 +511,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   /// Bell: new orders and support tickets waiting for a reply.
   Widget _notificationBell() {
-    final waiting = _supportQueue.where((t) => t.unread > 0).toList()
+    final waiting = _needsAttention(_supportQueue)
       ..sort((a, b) => b.lastActivity.compareTo(a.lastActivity));
     final count = _newOrders + waiting.length;
     return PopupMenuButton<String>(
@@ -544,7 +560,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
-              trailing: Text('${t.unread}',
+              trailing: Text(t.unread > 0 ? '${t.unread}' : 'New',
                   style: const TextStyle(color: AppColors.primary, fontWeight: FontWeight.w800)),
             ),
           ),
@@ -635,7 +651,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             }
           },
           onUnreadChanged: (n) {
-            if (mounted && n != _supportUnread) setState(() => _supportUnread = n);
+            // Reading or replying changes what needs attention: recount.
+            _refreshSupportUnread();
           },
         );
       case AdminSection.settings:

@@ -897,6 +897,161 @@ async function expectError(name, fn, code) {
        (await db.query(`SELECT count(*)::int n FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename IN ('support_messages', 'support_tickets')`)).rows[0].n === 2);
     }
 
+    // ------------------------------------------------------------ Phase 4: rider <-> customer chat
+    console.log('\n12. Phase 4: rider and customer chat');
+    {
+    const buyer = customers[36], other = customers[37];
+    const r1User = await mkUser(null, '+919876500004');
+    const r2User = await mkUser(null, '+919876500005');
+    const r1 = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Ravi Teja', '+91 98765 00004', 'TS 09 ZZ 4') RETURNING id`)).rows[0].id;
+    const r2 = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Anil Rao', '+91 98765 00005', 'TS 09 ZZ 5') RETURNING id`)).rows[0].id;
+    await as(r1User, `SELECT link_rider_account()`);
+    await as(r2User, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1');
+    const price = Number(milk.selling_price);
+    const o = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: price });
+    const chat = (uid, id = o.id) => as(uid, `SELECT order_chat($1) AS r`, [id]).then(r => r.rows[0].r);
+    const say = (uid, body, id = o.id) => as(uid, `SELECT send_order_chat($1, $2) AS r`, [id, body]).then(r => r.rows[0].r);
+    const unread = (uid) => as(uid, `SELECT my_order_chat_unread() AS r`).then(r => r.rows[0].r);
+    const assign = (rid, name) => as(staff, `UPDATE orders SET rider_id = $2, rider_name = $3, order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [o.id, rid, name]);
+
+    const before = await chat(buyer);
+    ok('Before a rider is assigned the chat is visible but closed', before.can_send === false && before.messages.length === 0
+       && /assigned/.test(before.closed_reason));
+    await expectError('Nobody can send before a rider is assigned', async () => say(buyer, 'hello'), 'CHAT_CLOSED');
+    await expectError('A rider not on the order cannot open its chat', async () => chat(r1User), 'NOT_YOUR_ORDER');
+
+    await assign(r1, 'Ravi Teja');
+    const c1 = await chat(buyer);
+    ok('Once a rider is assigned the customer can chat and sees only the rider\'s first name',
+       c1.can_send === true && c1.rider_name === 'Ravi' && c1.customer_name == null);
+    const m1 = await say(buyer, 'Please ring the bell twice');
+    ok('A customer message is saved as "customer" and never returns account ids',
+       m1.sender_role === 'customer' && m1.mine === true && m1.sender_id === undefined && m1.rider_id === undefined);
+    const rc = await chat(r1User);
+    ok('The assigned rider reads it, with an unread count, and sees the customer\'s first name only',
+       rc.messages.length === 1 && rc.messages[0].mine === false && rc.unread === 1 && rc.rider_name == null
+       && !!rc.customer_name && !/\s/.test(rc.customer_name));
+    const ru = await unread(r1User);
+    ok('The rider\'s unread list shows the order', ru.length === 1 && ru[0].order_id === o.id && ru[0].unread === 1);
+    await as(r1User, `SELECT mark_order_chat_read($1)`, [o.id]);
+    ok('Marking read clears the rider\'s unread count', (await chat(r1User)).unread === 0 && (await unread(r1User)).length === 0);
+    await say(r1User, 'On my way, 5 minutes');
+    ok('The customer gets the rider\'s reply as unread', (await chat(buyer)).unread === 1 && (await unread(buyer)).length === 1);
+
+    // Privacy
+    const p1 = await say(r1User, 'Call me on +91 98765 43210 or 9876543210');
+    ok('Phone numbers typed in chat are hidden', !/\d{6,}/.test(p1.body.replace(/\s/g, '')) && /contact hidden/.test(p1.body) && p1.redacted === true);
+    const p2 = await say(buyer, 'mail me at someone@example.com');
+    ok('E-mail addresses typed in chat are hidden', !/@/.test(p2.body) && p2.redacted === true);
+    const otp = (await db.query(`SELECT delivery_otp FROM orders WHERE id = $1`, [o.id])).rows[0].delivery_otp;
+    const p3 = await say(buyer, `my OTP is ${otp}`);
+    ok('The delivery OTP is never sent through chat', !p3.body.includes(otp) && /OTP hidden/.test(p3.body));
+    const p4 = await say(buyer, 'Flat 302, 2nd floor, order total 250');
+    ok('Ordinary short numbers (flat, floor, amount) are kept', p4.body === 'Flat 302, 2nd floor, order total 250' && p4.redacted === false);
+    await expectError('An empty message is refused', async () => say(buyer, '   '), 'MESSAGE_REQUIRED');
+    await expectError('Overlong messages are refused', async () => say(buyer, 'x'.repeat(501)), 'MESSAGE_TOO_LONG');
+
+    // Who else can see it
+    await expectError('Another customer cannot read the chat', async () => chat(other), 'NOT_YOUR_ORDER');
+    await expectError('Another customer cannot post into it', async () => say(other, 'hi'), 'NOT_YOUR_ORDER');
+    await expectError('A different rider cannot read it', async () => chat(r2User), 'NOT_YOUR_ORDER');
+    ok('Outsiders read nothing from the table directly',
+       (await as(other, `SELECT count(*)::int n FROM order_chat_messages`)).rows[0].n === 0
+       && (await as(r2User, `SELECT count(*)::int n FROM order_chat_messages`)).rows[0].n === 0);
+    const sc = await chat(staff);
+    ok('Staff can read the whole chat (for disputes) with both first names', sc.messages.length >= 6 && sc.can_send === false
+       && sc.rider_name === 'Ravi' && !!sc.customer_name);
+    await expectError('Staff cannot write in a delivery chat', async () => say(staff, 'hello'), 'NOT_ALLOWED');
+    await expectError('Nobody inserts directly into the chat table', async () =>
+      as(buyer, `INSERT INTO order_chat_messages (order_id, sender_role, body) VALUES ($1, 'rider', 'fake rider')`, [o.id]), 'permission denied');
+    await expectError('Nobody edits chat messages', async () =>
+      as(buyer, `UPDATE order_chat_messages SET body = 'changed' WHERE order_id = $1`, [o.id]), 'permission denied');
+
+    // Reassignment
+    await assign(r2, 'Anil Rao');
+    await expectError('The previous rider loses access as soon as the order is reassigned', async () => chat(r1User), 'NOT_YOUR_ORDER');
+    ok('…and reads nothing from the table', (await as(r1User, `SELECT count(*)::int n FROM order_chat_messages`)).rows[0].n === 0);
+    const n2 = await chat(r2User);
+    ok('The new rider starts with a fresh chat (does not see the earlier conversation)', n2.messages.length === 0 && n2.can_send === true);
+    await say(r2User, 'Hi, I have your order now');
+    ok('The customer still sees everything, now with the new rider\'s name',
+       (await chat(buyer)).messages.length >= 7 && (await chat(buyer)).rider_name === 'Anil');
+
+    // Spam limit
+    let slowed = false;
+    for (let i = 0; i < 30 && !slowed; i++) {
+      try { await say(r2User, `ping ${i}`); } catch (e) { slowed = /SLOW_DOWN/.test(e.message); }
+    }
+    ok('Message flooding is slowed down', slowed);
+
+    // After delivery
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [o.id]);
+    const done = await chat(buyer);
+    ok('After delivery the chat is read-only for both sides', done.can_send === false && /delivered/i.test(done.closed_reason)
+       && done.messages.length > 0);
+    await expectError('Nobody can send after delivery', async () => say(buyer, 'thanks'), 'CHAT_CLOSED');
+    ok('Delivered orders drop out of the unread list', (await unread(buyer)).length === 0);
+    ok('Anon reads no chat messages',
+       (await as(null, `SELECT count(*)::int n FROM order_chat_messages`).catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n === 0);
+    ok('Order chat is published for Realtime',
+       (await db.query(`SELECT count(*)::int n FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND tablename = 'order_chat_messages'`)).rows[0].n === 1);
+    }
+
+    // ------------------------------------------------------------ coupon orders
+    console.log('\n13. Orders with a coupon discount');
+    {
+    const buyer = customers[38];
+    const milk = await V('VAR-1-1');
+    const price = Number(milk.selling_price);
+    let placed = null, err = '';
+    try {
+      placed = await order(buyer, [{ variant_id: milk.id, quantity: 3 }],
+        { item_total: price * 3, discount_amount: 50, delivery_fee: 0, taxes: 5, grand_total: price * 3 + 5 - 50, tip_amount: 10 });
+    } catch (e) { err = e.message; }
+    ok('An order with a coupon discount and a tip is placed', !!placed, err);
+    if (placed) {
+      let accErr = '';
+      try { await setStatus(staff, placed.id, `order_status = 'confirmed'`); } catch (e) { accErr = e.message; }
+      ok('Staff can accept the coupon order', accErr === '' &&
+         (await db.query(`SELECT order_status FROM orders WHERE id = $1`, [placed.id])).rows[0].order_status === 'confirmed', accErr);
+    }
+    }
+
+    // ------------------------------------------------------------ Phase 5: no phone numbers between customer and rider
+    console.log('\n14. Phase 5: customer and rider never see each other\'s phone number');
+    {
+    const buyer = customers[39];
+    const rUser = await mkUser(null, '+919876500006');
+    const rid = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Kiran Das', '+91 98765 00006', 'TS 09 ZZ 6') RETURNING id`)).rows[0].id;
+    await as(rUser, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1');
+    const o = await order(buyer, [{ variant_id: milk.id, quantity: 1 }], { item_total: Number(milk.selling_price) });
+    await as(staff, `UPDATE orders SET rider_id = $2, rider_name = 'Kiran Das', rider_phone = '+91 98765 00006', order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [o.id, rid]);
+    ok('Assigning a rider does not store the rider\'s phone on the order',
+       (await db.query(`SELECT rider_phone FROM orders WHERE id = $1`, [o.id])).rows[0].rider_phone === null);
+    const mine = (await as(buyer, `SELECT * FROM orders WHERE id = $1`, [o.id])).rows[0];
+    ok('The customer sees the rider\'s name but no phone number', mine.rider_name === 'Kiran Das' && mine.rider_phone === null);
+    ok('The customer cannot read delivery partner records (phone numbers)',
+       (await as(buyer, `SELECT count(*)::int n FROM delivery_partners`)).rows[0].n === 0);
+    ok('The rider cannot read the customer\'s profile (phone number)',
+       (await as(rUser, `SELECT count(*)::int n FROM profiles WHERE id = $1`, [buyer])).rows[0].n === 0);
+    ok('The rider cannot read the customer\'s saved addresses',
+       (await as(rUser, `SELECT count(*)::int n FROM user_addresses WHERE user_id = $1`, [buyer])).rows[0].n === 0);
+    const rv = (await as(rUser, `SELECT * FROM rider_orders_view WHERE id = $1`, [o.id])).rows[0];
+    ok('The rider\'s order view has no customer phone (and no OTP)',
+       !!rv && !Object.keys(rv).some(k => /phone/.test(k) && k !== 'rider_phone') && rv.rider_phone === null && !('delivery_otp' in rv));
+    ok('Staff can still look up the rider\'s number',
+       (await as(staff, `SELECT phone FROM delivery_partners WHERE id = $1`, [rid])).rows[0].phone === '+91 98765 00006');
+    await db.query(`UPDATE orders SET rider_phone = '+91 99999 99999' WHERE id = $1`, [o.id]);
+    ok('Even a direct database write cannot put a phone number back on the order',
+       (await db.query(`SELECT rider_phone FROM orders WHERE id = $1`, [o.id])).rows[0].rider_phone === null);
+    const t = (await as(rUser, `SELECT report_delivery_issue($1, 'customer_unreachable', 'No answer on chat') AS r`, [o.id])).rows[0].r;
+    ok('"Customer not responding" alerts the store with a high-priority ticket',
+       /^T-\d+$/.test(t.ticket_number)
+       && (await db.query(`SELECT priority FROM support_tickets WHERE id = $1`, [t.ticket_id])).rows[0].priority === 'high');
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT
