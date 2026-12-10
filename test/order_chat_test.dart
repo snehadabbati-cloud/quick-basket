@@ -251,4 +251,22 @@ void main() {
     expect(await openSheet(tester, label: 'customer', canChat: true, store: '', tap: 'contact-store'), isNull);
     expect(find.text('Store support number is not set up yet'), findsOneWidget);
   });
+
+  testWidgets('Store support shows the number with Copy and Call (works on a computer)', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (context) => TextButton(onPressed: () => showStoreSupportCall(context, '+918888888888'), child: const Text('open')),
+      ),
+    ));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text('+91 88888 88888'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.text('Call'), findsOneWidget);
+  });
+
+  test('Store numbers are formatted for reading', () {
+    expect(formatStorePhone('+918888888888'), '+91 88888 88888');
+    expect(formatStorePhone('8888888888'), '88888 88888');
+  });
 }

@@ -43,9 +43,10 @@ class DeliveryConfig {
   /// Grace period on top of the promised ETA for a delivery to count as on-time.
   static const Duration onTimeGrace = Duration(minutes: 10);
 
-  /// Dark store support line shown to riders. Empty = not configured (the app
-  /// says so instead of dialling a placeholder number).
-  static const String storeSupportPhone = String.fromEnvironment('STORE_SUPPORT_PHONE', defaultValue: '');
+  /// Store support line for customers and riders (Phase 5: they call the
+  /// store, never each other). The store's own public number, not a secret.
+  /// Override per build with --dart-define=STORE_SUPPORT_PHONE=+91XXXXXXXXXX.
+  static const String storeSupportPhone = String.fromEnvironment('STORE_SUPPORT_PHONE', defaultValue: '+918888888888');
 
   /// DEBUG BUILDS ONLY: login code for the built-in test riders
   /// (TestRiderFixtures), whose phone numbers are fictional — no SMS is sent.

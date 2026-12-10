@@ -5,6 +5,7 @@ import '../../../core/config/delivery_config.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
 import '../../../services/supabase_service.dart';
+import '../../order_chat/private_contact_sheet.dart';
 
 /// Formatting, distance and device-intent helpers for the rider app.
 class RiderFormat {
@@ -128,11 +129,8 @@ class RiderIntents {
     if (!ok && context.mounted) riderToast(context, 'Couldn\'t start a call to $phone');
   }
 
-  static Future<void> callStore(BuildContext context) => call(
-        context,
-        DeliveryConfig.storeSupportPhone,
-        unavailableMessage: 'Store support number isn\'t configured. Ask your store manager.',
-      );
+  /// Shows the store number with Copy / Call (works on a computer too).
+  static Future<void> callStore(BuildContext context) => showStoreSupportCall(context);
 
   /// Opens Google Maps turn-by-turn navigation to the customer or the store.
   static Future<void> navigate(BuildContext context, {OrderModel? to, bool toStore = false}) async {

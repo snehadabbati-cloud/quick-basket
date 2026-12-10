@@ -296,13 +296,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     if (choice == 'chat') {
       await openOrderChat(context, orderId: _activeOrder.id, title: _activeOrder.riderName);
     } else if (choice == 'store') {
-      final ok = await callStoreSupport();
-      if (!ok && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Could not start the call. Use chat or Help instead.'),
-          behavior: SnackBarBehavior.floating,
-        ));
-      }
+      await showStoreSupportCall(context);
     }
   }
 

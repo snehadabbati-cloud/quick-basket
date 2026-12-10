@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../core/config/delivery_config.dart';
 import '../../core/constants/app_colors.dart';
@@ -90,4 +91,72 @@ Future<bool> callStoreSupport([String? storePhone]) async {
   } catch (_) {
     return false;
   }
+}
+
+/// "+918888888888" -> "+91 88888 88888".
+String formatStorePhone(String raw) {
+  final d = raw.replaceAll(RegExp(r'[^\d]'), '');
+  if (d.length == 12 && d.startsWith('91')) return '+91 ${d.substring(2, 7)} ${d.substring(7)}';
+  if (d.length == 10) return '${d.substring(0, 5)} ${d.substring(5)}';
+  return raw;
+}
+
+/// Shows the store's support number with Copy and Call. A computer's browser
+/// can't place phone calls itself (it hands the number to an app such as
+/// Phone Link, if one is set up), so the number is always shown to read or
+/// copy. On a phone, "Call" opens the dialer.
+Future<void> showStoreSupportCall(BuildContext context, [String? storePhone]) {
+  final phone = (storePhone ?? DeliveryConfig.storeSupportPhone).trim();
+  return showDialog<void>(
+    context: context,
+    builder: (dialogContext) {
+      String? note;
+      return StatefulBuilder(
+        builder: (dialogContext, setState) => AlertDialog(
+          title: const Text('QuickBasket support'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (phone.isEmpty)
+                const Text('The store support number is not set up yet.')
+              else ...[
+                SelectableText(formatStorePhone(phone),
+                    key: const ValueKey('store-phone'),
+                    style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: AppColors.primary)),
+                const SizedBox(height: 6),
+                const Text('On a computer, call this number from your phone.',
+                    style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
+              ],
+              if (note != null) ...[
+                const SizedBox(height: 8),
+                Text(note!, style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Close')),
+            if (phone.isNotEmpty) ...[
+              TextButton.icon(
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                label: const Text('Copy'),
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: phone));
+                  setState(() => note = 'Number copied.');
+                },
+              ),
+              FilledButton.icon(
+                icon: const Icon(Icons.call_rounded, size: 18),
+                label: const Text('Call'),
+                onPressed: () async {
+                  final ok = await callStoreSupport(phone);
+                  if (!ok) setState(() => note = 'No calling app on this device. Dial the number from your phone.');
+                },
+              ),
+            ],
+          ],
+        ),
+      );
+    },
+  );
 }
