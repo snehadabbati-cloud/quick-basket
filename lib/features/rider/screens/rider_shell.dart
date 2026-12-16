@@ -446,6 +446,7 @@ class _NewRequestBanner extends StatelessWidget {
                 Text(
                   [
                     order.orderNumber,
+                    if (order.replacementLabel != null) order.replacementLabel!,
                     if (km != null) RiderFormat.km(km),
                     qbRupees(pay) + (order.tipAmount > 0 ? ' + ${qbRupees(order.tipAmount)} tip' : ''),
                   ].join(' · '),

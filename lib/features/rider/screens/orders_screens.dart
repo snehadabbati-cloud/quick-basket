@@ -184,7 +184,8 @@ class RiderOrderHistoryDetailScreen extends StatelessWidget {
                             [
                               if (RiderFormat.dropKm(d) != null) RiderFormat.km(RiderFormat.dropKm(d)),
                               if (d.items.isNotEmpty) '${d.items.fold<int>(0, (s, i) => s + i.quantity)} items',
-                              d.isCod ? 'COD' : 'Prepaid',
+                              d.isCod ? 'COD' : (d.isFreeOfCharge ? 'Free' : 'Prepaid'),
+                              if (d.replacementLabel != null) d.replacementLabel!,
                             ].join(' · '),
                             style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                           ),

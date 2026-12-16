@@ -229,8 +229,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final isCancel = to == OrderStatus.cancelled;
     final by = isCancel ? (cancelledBy ?? 'store') : null;
     final cancelReason = isCancel ? (reason ?? 'Cancelled by store') : null;
-    final refundStatus = isCancel ? (order.isCod ? 'none' : 'initiated') : null;
-    final paymentStatus = isCancel ? (order.isCod ? 'pending' : 'refunded') : null;
+    // A free replacement had nothing paid, so nothing to refund.
+    final refundStatus = isCancel ? (order.isCod || order.isFreeOfCharge ? 'none' : 'initiated') : null;
+    final paymentStatus = isCancel && !order.isFreeOfCharge ? (order.isCod ? 'pending' : 'refunded') : null;
 
     final accepted = await SupabaseService().updateOrderStatus(
       order.id,

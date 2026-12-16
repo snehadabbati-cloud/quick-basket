@@ -153,9 +153,9 @@ class InventoryException implements Exception {
       case 'INVALID_TAG':
         return const InventoryException('INVALID_TAG', "One of the feedback options isn't recognised.");
       case 'NOT_IN_ORDER':
-        return const InventoryException('NOT_IN_ORDER', 'You can only review products from this order.');
+        return InventoryException(code, details ?? 'You can only review products from this order.');
       case 'REASON_REQUIRED':
-        return const InventoryException('REASON_REQUIRED', 'Give a reason for hiding this review.');
+        return InventoryException(code, details ?? 'Give a reason for hiding this review.');
       // Tips (Phase 2)
       case 'INVALID_TIP':
         return const InventoryException('INVALID_TIP', 'Tips are whole rupees from ₹1 to ₹500.');
@@ -176,6 +176,23 @@ class InventoryException implements Exception {
         return const InventoryException('NOT_SIGNED_IN', 'Please sign in to contact support.');
       case 'NOT_ALLOWED':
         return InventoryException(code, details ?? 'You are not allowed to do that.');
+      // Ticket resolutions
+      case 'ORDER_NOT_DELIVERED':
+        return InventoryException(code, details ?? 'Replacements and refunds can be given after the order is delivered.');
+      case 'QUANTITY_TOO_HIGH':
+        return InventoryException(code, details ?? 'That is more than can still be replaced or refunded.');
+      case 'REFUND_TOO_HIGH':
+        return InventoryException(code, details ?? 'Refunds cannot exceed what the customer paid.');
+      case 'REFUND_NOT_PENDING':
+        return InventoryException(code, details ?? 'This refund is not waiting to be paid.');
+      case 'REFERENCE_REQUIRED':
+        return InventoryException(code, details ?? 'Enter the UPI or bank transaction id of the payment you made.');
+      case 'REPLACEMENT_ORDER':
+        return InventoryException(code, details ?? 'This is a free replacement. Rate or tip on the original order instead.');
+      case 'RESOLUTION_NOT_FOUND':
+        return const InventoryException('RESOLUTION_NOT_FOUND', 'That replacement or refund could not be found.');
+      case 'TICKET_CLOSED':
+        return InventoryException(code, details ?? 'This ticket is closed.');
       // Rider <-> customer chat (Phase 4)
       case 'CHAT_CLOSED':
         return InventoryException(code, details ?? 'This chat is closed.');
@@ -199,6 +216,8 @@ class InventoryException implements Exception {
     'INVALID_CATEGORY', 'MESSAGE_REQUIRED', 'MESSAGE_TOO_LONG', 'PHOTO_REQUIRED', 'ORDER_REQUIRED',
     'INVALID_ATTACHMENT', 'TOO_MANY_TICKETS', 'TICKET_NOT_FOUND', 'TICKET_CLOSED', 'NOT_ALLOWED', 'SLOW_DOWN',
     'INVALID_PRIORITY', 'NOT_SIGNED_IN', 'CHAT_CLOSED',
+    'ORDER_NOT_DELIVERED', 'QUANTITY_TOO_HIGH', 'REFUND_TOO_HIGH', 'REFUND_NOT_PENDING', 'RESOLUTION_NOT_FOUND',
+    'REFERENCE_REQUIRED', 'REPLACEMENT_ORDER',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

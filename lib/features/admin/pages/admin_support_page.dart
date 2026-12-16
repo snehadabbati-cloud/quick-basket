@@ -6,6 +6,7 @@ import '../../../models/support_models.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../../support/support_widgets.dart';
+import '../widgets/ticket_resolution_panel.dart';
 
 /// Staff-only server calls for the Support page. Injectable for tests.
 class AdminSupportBackend {
@@ -13,7 +14,10 @@ class AdminSupportBackend {
   final Future<void> Function(String ticketId, {String? status, String? priority, bool? assignToMe}) update;
   final SupportBackend chat;
 
-  const AdminSupportBackend({required this.queue, required this.update, required this.chat});
+  /// Replacement / refund actions. Null hides them (e.g. in tests).
+  final ResolutionBackend? resolutions;
+
+  const AdminSupportBackend({required this.queue, required this.update, required this.chat, this.resolutions});
 
   factory AdminSupportBackend.live() {
     final svc = SupabaseService();
@@ -21,6 +25,7 @@ class AdminSupportBackend {
       queue: svc.getAdminSupportQueue,
       update: svc.updateSupportTicket,
       chat: SupportBackend.live(),
+      resolutions: ResolutionBackend.live(),
     );
   }
 }
@@ -778,6 +783,19 @@ class _AdminTicketChatState extends State<AdminTicketChat> {
         const Divider(height: 1, color: AppColors.border),
         _person(),
         const Divider(height: 1, color: AppColors.border),
+        // Replacement / refund for customer tickets about an order.
+        if (widget.backend.resolutions != null && _t.orderId != null && _t.raisedByRole != 'rider') ...[
+          TicketResolutionPanel(
+            ticketId: _t.id,
+            backend: widget.backend.resolutions!,
+            refreshToken: _shown,
+            onChanged: () {
+              _load();
+              widget.onChanged();
+            },
+          ),
+          const Divider(height: 1, color: AppColors.border),
+        ],
         Expanded(child: _messages()),
         if (_closed && !_internalTicket)
           Container(

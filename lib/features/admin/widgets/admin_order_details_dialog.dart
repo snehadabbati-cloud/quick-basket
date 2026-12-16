@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
+import '../../../shared_widgets/replacement_tag.dart';
 import '../../../services/supabase_service.dart';
 import 'admin_orders_logic.dart';
 import 'assign_rider_dialog.dart';
@@ -101,8 +102,9 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
   Future<void> _rejectOrder() async {
     setState(() => _isUpdating = true);
     final isCod = _order.isCod;
-    final refundStatus = isCod ? 'none' : 'initiated';
-    final paymentStatus = isCod ? 'pending' : 'refunded';
+    // A free replacement had nothing paid, so nothing to refund.
+    final refundStatus = isCod || _order.isFreeOfCharge ? 'none' : 'initiated';
+    final paymentStatus = _order.isFreeOfCharge ? null : (isCod ? 'pending' : 'refunded');
     // The database releases (or, after pickup, holds for return) the stock.
     await SupabaseService().updateOrderStatus(
       _order.id,
@@ -514,6 +516,7 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
                       _buildStatusBadge(_order.status),
                     ],
                   ),
+                  ReplacementTag(_order, padding: const EdgeInsets.only(top: 4)),
                   const SizedBox(height: 2),
                   Row(
                     children: [
@@ -529,7 +532,7 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
                           borderRadius: BorderRadius.circular(4),
                         ),
                         child: Text(
-                          _order.paymentStatus.toUpperCase(),
+                          _order.paymentStatusLabel,
                           style: TextStyle(
                             fontSize: 9,
                             fontWeight: FontWeight.w800,
@@ -860,7 +863,7 @@ class _AdminOrderDetailsDialogState extends State<AdminOrderDetailsDialog> {
                       child: Text(
                         _order.cancelledBy == 'store' || _order.cancellationReason == 'Cancelled by store'
                             ? 'Cancelled by Store • Items Restocked'
-                            : (_order.isCod
+                            : (_order.isCod || _order.isFreeOfCharge
                                 ? 'Cancelled by Customer • No Payment Collected • Items Restocked'
                                 : 'Cancelled by Customer • ${_order.refundStatus == 'processed' ? "Refund Processed" : "Refund Initiated"} • Items Restocked'),
                         style: const TextStyle(fontWeight: FontWeight.w800, color: AppColors.error, fontSize: 13),

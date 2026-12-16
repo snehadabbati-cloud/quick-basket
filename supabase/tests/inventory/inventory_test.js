@@ -1052,6 +1052,273 @@ async function expectError(name, fn, code) {
        && (await db.query(`SELECT priority FROM support_tickets WHERE id = $1`, [t.ticket_id])).rows[0].priority === 'high');
     }
 
+    // ------------------------------------------------------------ Ticket resolutions: replacement and refund
+    console.log('\n15. Ticket resolutions: replacement and refund');
+    {
+    const cust = await mkUser(null, '+919876500101');
+    const other = await mkUser(null, '+919876500102');
+    const milk = await V('VAR-1-1'), tea = await V('VAR-16-1');
+    const mp = Number(milk.selling_price), tp = Number(tea.selling_price);
+    const itemTotal = mp * 2 + tp;
+    // Coupon of Rs 20 on a COD order; Rs 10 tip.
+    const o = await order(cust, [{ variant_id: milk.id, quantity: 2 }, { variant_id: tea.id, quantity: 1 }],
+      { item_total: itemTotal, discount_amount: 20, delivery_fee: 0, taxes: 5, grand_total: itemTotal + 5 - 20 + 10, tip_amount: 10 });
+    const lines = (await db.query(`SELECT * FROM order_items WHERE order_id = $1`, [o.id])).rows;
+    const milkLine = lines.find(l => l.variant_id === milk.id), teaLine = lines.find(l => l.variant_id === tea.id);
+    const tk = (await as(cust, `SELECT create_support_ticket('damaged_item', 'Milk packet burst', $1, $2) AS r`, [o.id, `${cust}/milk.jpg`])).rows[0].r;
+    const opts = (uid = staff) => as(uid, `SELECT ticket_resolution_options($1) AS r`, [tk.ticket_id]).then(r => r.rows[0].r);
+    const resolve = (kind, items, note = null, uid = staff, tid = tk.ticket_id) =>
+      as(uid, `SELECT resolve_support_ticket($1, $2, $3::jsonb, $4) AS r`, [tid, kind, JSON.stringify(items), note]).then(r => r.rows[0].r);
+    const msgs = async (uid = cust) => (await as(uid, `SELECT support_ticket_thread($1) AS r`, [tk.ticket_id])).rows[0].r.messages;
+    const ticketRow = async () => (await db.query(`SELECT * FROM support_tickets WHERE id = $1`, [tk.ticket_id])).rows[0];
+
+    const o0 = await opts();
+    ok('Before delivery, staff see the items but cannot resolve yet', o0.can_resolve === false && /delivered/.test(o0.reason) && o0.items.length === 2);
+    await expectError('Nothing can be resolved before the order is delivered', async () =>
+      resolve('refund', [{ order_item_id: milkLine.id, quantity: 1 }]), 'ORDER_NOT_DELIVERED');
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [o.id]);
+    const o1 = await opts();
+    const milkOpt = o1.items.find(i => i.order_item_id === milkLine.id);
+    ok('After delivery staff can resolve; each line shows what is left and the refund per item',
+       o1.can_resolve === true && milkOpt.remaining === 2 && milkOpt.refund_each_paise > 0 && milkOpt.refund_each_paise < mp * 100
+       && o1.order.is_real_money === true);
+    await expectError('Customers cannot see resolution options', async () => opts(cust), 'NOT_ALLOWED');
+    await expectError('Customers cannot resolve their own ticket', async () =>
+      resolve('refund', [{ order_item_id: milkLine.id, quantity: 1 }], null, cust), 'NOT_ALLOWED');
+
+    // Replacement
+    const milkBefore = (await V('VAR-1-1')).reserved_quantity;
+    const rep = await resolve('replacement', [{ order_item_id: milkLine.id, quantity: 1 }], 'Packet burst in transit');
+    const ro = (await db.query(`SELECT * FROM orders WHERE id = $1`, [rep.replacement_order_id])).rows[0];
+    ok('A replacement creates a free order for the same customer and address, linked to the original',
+       ro.user_id === cust && ro.address_id === o.address_id && Number(ro.grand_total) === 0 && ro.payment_method === 'replacement'
+       && ro.replacement_for === o.id && ro.order_number === o.order_number + '-R1' && Number(ro.discount_amount) === Number(ro.item_total));
+    ok('…and reserves the stock for it', (await V('VAR-1-1')).reserved_quantity === milkBefore + 1);
+    ok('The customer can see and track the replacement order',
+       (await as(cust, `SELECT count(*)::int n FROM orders WHERE id = $1`, [ro.id])).rows[0].n === 1);
+    const m1 = await msgs();
+    ok('The customer is told in the ticket, without staff names or internal notes',
+       m1.some(m => /free replacement/.test(m.body || '') && m.body.includes(`under order ${o.order_number} in`) && !m.body.includes(ro.order_number)) && !m1.some(m => m.is_internal_note));
+    ok('Staff see an internal note of who did it and why',
+       (await msgs(staff)).some(m => m.is_internal_note && /created replacement order/.test(m.body) && /Packet burst/.test(m.body)));
+    ok('The ticket moves to in progress while the replacement is on its way', (await ticketRow()).status === 'in_progress');
+
+    // Quantity limits
+    await expectError('An item cannot be replaced/refunded more times than it was ordered', async () =>
+      resolve('replacement', [{ order_item_id: milkLine.id, quantity: 2 }]), 'QUANTITY_TOO_HIGH');
+    await expectError('Items from another order are refused', async () =>
+      resolve('refund', [{ order_item_id: (await db.query(`SELECT id FROM order_items WHERE order_id <> $1 LIMIT 1`, [o.id])).rows[0].id, quantity: 1 }]), 'NOT_IN_ORDER');
+    await expectError('Bad quantities are refused', async () =>
+      resolve('refund', [{ order_item_id: teaLine.id, quantity: 'lots' }]), 'INVALID_QUANTITY');
+
+    // Refund (COD = real money due)
+    const ratio = 20 / itemTotal;
+    const ref = await resolve('refund', [{ order_item_id: milkLine.id, quantity: 1 }]);
+    ok('A refund is worked out by the server: price minus its share of the coupon',
+       ref.amount_paise === Math.round(mp * (1 - ratio) * 100) && ref.status === 'pending' && ref.is_real_money === true);
+    ok('The customer is told the refund amount', (await msgs()).some(m => /Refund of ₹/.test(m.body || '') && /approved/.test(m.body)));
+    ok('Milk is now fully used (1 replaced + 1 refunded)', (await opts()).items.find(i => i.order_item_id === milkLine.id).remaining === 0);
+    await expectError('…so it cannot be refunded again', async () =>
+      resolve('refund', [{ order_item_id: milkLine.id, quantity: 1 }]), 'QUANTITY_TOO_HIGH');
+    await expectError('A COD refund must say how it was paid', async () =>
+      as(staff, `SELECT mark_refund_paid($1, 'simulated')`, [ref.id]), 'INVALID_KIND');
+    await expectError('Customers cannot mark refunds as paid', async () =>
+      as(cust, `SELECT mark_refund_paid($1, 'upi', 'x')`, [ref.id]), 'NOT_ALLOWED');
+    await as(staff, `SELECT mark_refund_paid($1, 'upi', 'UPI-REF-123')`, [ref.id]);
+    const paid = (await db.query(`SELECT * FROM ticket_resolutions WHERE id = $1`, [ref.id])).rows[0];
+    ok('Staff record the UPI refund; the customer sees it with the reference',
+       paid.status === 'completed' && paid.payout_method === 'upi'
+       && (await msgs()).some(m => /sent by UPI \(reference UPI-REF-123\)/.test(m.body || '')));
+    await expectError('A refund cannot be marked paid twice', async () =>
+      as(staff, `SELECT mark_refund_paid($1, 'upi', 'again')`, [ref.id]), 'REFUND_NOT_PENDING');
+    ok('The ticket stays open while the replacement is still on its way', (await ticketRow()).status === 'in_progress');
+
+    // Replacement delivered -> everything done -> ticket resolved
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [ro.id]);
+    const repRow = (await db.query(`SELECT status FROM ticket_resolutions WHERE id = $1`, [rep.id])).rows[0];
+    ok('When the replacement is delivered the resolution completes and the ticket is resolved',
+       repRow.status === 'completed' && (await ticketRow()).status === 'resolved'
+       && (await msgs()).some(m => m.body === `Your replacement for order ${o.order_number} was delivered.`));
+
+    // Cancelled replacement frees the item again
+    const rep2 = await resolve('replacement', [{ order_item_id: teaLine.id, quantity: 1 }]);
+    await db.query(`UPDATE orders SET order_status = 'cancelled', cancelled_by = 'admin' WHERE id = $1`, [rep2.replacement_order_id]);
+    ok('Cancelling a replacement order cancels the resolution and frees the item',
+       (await db.query(`SELECT status FROM ticket_resolutions WHERE id = $1`, [rep2.id])).rows[0].status === 'cancelled'
+       && (await opts()).items.find(i => i.order_item_id === teaLine.id).remaining === 1);
+
+    // Refund cap and withdrawing
+    const ref2 = await resolve('refund', [{ order_item_id: teaLine.id, quantity: 1 }]);
+    const totalRefunds = (await db.query(`SELECT COALESCE(SUM(amount_paise),0)::int s FROM ticket_resolutions WHERE order_id = $1 AND kind = 'refund' AND status <> 'cancelled'`, [o.id])).rows[0].s;
+    ok('Refunds never exceed what the customer paid (tip excluded)', totalRefunds <= Math.round((itemTotal + 5 - 20) * 100));
+    await expectError('Withdrawing a refund needs a reason', async () =>
+      as(staff, `SELECT cancel_ticket_resolution($1, '  ')`, [ref2.id]), 'REASON_REQUIRED');
+    await as(staff, `SELECT cancel_ticket_resolution($1, 'Customer found the item')`, [ref2.id]);
+    ok('A due refund can be withdrawn with a reason; the customer is told',
+       (await db.query(`SELECT status FROM ticket_resolutions WHERE id = $1`, [ref2.id])).rows[0].status === 'cancelled'
+       && (await msgs()).some(m => /withdrawn: Customer found the item/.test(m.body || '')));
+    await expectError('A replacement is withdrawn by cancelling its order, not here', async () =>
+      as(staff, `SELECT cancel_ticket_resolution($1, 'no')`, [rep.id]), 'NOT_ALLOWED');
+
+    // Test Mode (online) order: refund is not real money
+    const on = await order(other, [{ variant_id: milk.id, quantity: 1 }],
+      { item_total: mp, grand_total: mp, payment_method: 'razorpay', payment_status: 'captured' });
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [on.id]);
+    const onLine = (await db.query(`SELECT id FROM order_items WHERE order_id = $1`, [on.id])).rows[0];
+    const tk2 = (await as(other, `SELECT create_support_ticket('missing_item', 'Milk missing', $1) AS r`, [on.id])).rows[0].r;
+    const ref3 = await resolve('refund', [{ order_item_id: onLine.id, quantity: 1 }], null, staff, tk2.ticket_id);
+    await as(staff, `SELECT mark_refund_paid($1, 'upi', 'x')`, [ref3.id]);
+    const r3 = (await db.query(`SELECT * FROM ticket_resolutions WHERE id = $1`, [ref3.id])).rows[0];
+    const m3 = (await as(other, `SELECT support_ticket_thread($1) AS r`, [tk2.ticket_id])).rows[0].r.messages;
+    ok('An online (Test Mode) order\'s refund is recorded as Test Mode, never real money',
+       r3.is_real_money === false && r3.payout_method === 'simulated' && m3.some(m => /no real money/i.test(m.body || '')));
+    ok('…and with nothing else pending the ticket is resolved',
+       (await db.query(`SELECT status FROM support_tickets WHERE id = $1`, [tk2.ticket_id])).rows[0].status === 'resolved');
+
+    // Out of stock replacement leaves nothing behind
+    const short = await order(other, [{ variant_id: tea.id, quantity: 1 }], { item_total: tp });
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [short.id]);
+    const shortLine = (await db.query(`SELECT id FROM order_items WHERE order_id = $1`, [short.id])).rows[0];
+    const tk3 = (await as(other, `SELECT create_support_ticket('wrong_item', 'Wrong tea', $1) AS r`, [short.id])).rows[0].r;
+    // Sell out the tea with a real order (stock rules stay intact), cancel it afterwards.
+    const teaNow = await V('VAR-16-1');
+    const avail = teaNow.stock_quantity - teaNow.reserved_quantity;
+    const hoard = avail > 0 ? await order(other, [{ variant_id: tea.id, quantity: avail }], { item_total: tp * avail }) : null;
+    const before = (await db.query(`SELECT count(*)::int n FROM ticket_resolutions`)).rows[0].n;
+    await expectError('No stock: the replacement is refused (offer a refund instead)', async () =>
+      resolve('replacement', [{ order_item_id: shortLine.id, quantity: 1 }], null, staff, tk3.ticket_id), 'INSUFFICIENT_STOCK');
+    ok('…and nothing was saved', (await db.query(`SELECT count(*)::int n FROM ticket_resolutions`)).rows[0].n === before);
+    if (hoard) await db.query(`UPDATE orders SET order_status = 'cancelled', cancelled_by = 'admin' WHERE id = $1`, [hoard.id]);
+
+    // Rider tickets, direct writes, fake replacement orders
+    await expectError('Customers cannot place free "replacement" orders themselves', async () =>
+      order(other, [{ variant_id: milk.id, quantity: 1 }], { item_total: mp, grand_total: 0, payment_method: 'replacement' }), 'NOT_ALLOWED');
+    await expectError('Nobody writes resolutions directly', async () =>
+      as(staff, `INSERT INTO ticket_resolutions (ticket_id, order_id, kind, amount_paise) VALUES ($1, $2, 'refund', 99999)`, [tk.ticket_id, o.id]), 'permission denied');
+    ok('Customers cannot read the resolutions table',
+       (await as(cust, `SELECT count(*)::int n FROM ticket_resolutions`)).rows[0].n === 0);
+    }
+
+    // ------------------------------------------------------------ Replacements shown under the original order
+    console.log('\n16. Replacements under the original order');
+    {
+    const cust = await mkUser(null, '+919876500201');
+    const other = await mkUser(null, '+919876500202');
+    const riderUser = await mkUser(null, '+919876500203');
+    const rider = (await as(staff, `INSERT INTO delivery_partners (name, phone, vehicle_number) VALUES ('Vijay Rao', '+91 98765 00203', 'TS 09 ZZ 9') RETURNING id`)).rows[0].id;
+    await as(riderUser, `SELECT link_rider_account()`);
+    const milk = await V('VAR-1-1');
+    const mp = Number(milk.selling_price);
+    const row = async (id) => (await db.query(`SELECT * FROM orders WHERE id = $1`, [id])).rows[0];
+    const resolve = (tid, kind, item, qty = 1) => as(staff, `SELECT resolve_support_ticket($1, $2, $3::jsonb, NULL) AS r`,
+      [tid, kind, JSON.stringify([{ order_item_id: item, quantity: qty }])]).then(r => r.rows[0].r);
+    const ticket = (uid, orderId) => as(uid, `SELECT create_support_ticket('missing_item', 'Not in the bag', $1) AS r`, [orderId]).then(r => r.rows[0].r);
+    const refunds = (uid) => as(uid, `SELECT my_order_refunds() AS r`).then(r => r.rows[0].r);
+    const assign = (id) => as(staff, `UPDATE orders SET rider_id = $2, rider_name = 'Vijay Rao', order_status = 'partner_assigned', delivery_stage = 'assigned' WHERE id = $1`, [id, rider]);
+    const verify = (id, otp) => as(riderUser, `SELECT verify_doorstep_otp($1, $2) AS r`, [id, otp]).then(r => r.rows[0].r);
+
+    const o = await order(cust, [{ variant_id: milk.id, quantity: 8 }], { item_total: mp * 8, grand_total: mp * 8 });
+    await assign(o.id);
+    await as(riderUser, `SELECT set_delivery_stage($1, 'picked_up')`, [o.id]);
+    const oOtp = (await row(o.id)).delivery_otp;
+    ok('The original is delivered with its own OTP', (await verify(o.id, oOtp)).success === true);
+    const line = (await items(o.id))[0];
+    const tk = await ticket(cust, o.id);
+
+    // 1. Relationship, not the number
+    const rep = await resolve(tk.ticket_id, 'replacement', line.id);
+    const r1 = await row(rep.replacement_order_id);
+    ok('A replacement is linked by replacement_for and carries the original order number for display',
+       r1.replacement_for === o.id && r1.original_order_number === o.order_number);
+    const lookalike = await order(cust, [{ variant_id: milk.id, quantity: 1 }], { item_total: mp, order_number: `${o.order_number}-R9` });
+    const la = await row(lookalike.id);
+    ok('An ordinary order whose number merely ends in -R9 is not a replacement', la.replacement_for === null && la.original_order_number === null);
+    await as(staff, `UPDATE orders SET original_order_number = 'QB-FAKE' WHERE id = $1`, [lookalike.id]);
+    ok('The display number cannot be faked on an ordinary order', (await row(lookalike.id)).original_order_number === null);
+
+    // 2. Separate secure OTP
+    ok('The replacement has its own 4-digit OTP, different from the original order',
+       /^[1-9][0-9]{3}$/.test(r1.delivery_otp) && r1.delivery_otp !== oOtp && r1.otp_attempts === 0);
+    const otps = [oOtp, r1.delivery_otp];
+    for (let i = 0; i < 4; i++) otps.push((await row((await resolve(tk.ticket_id, 'replacement', line.id)).replacement_order_id)).delivery_otp);
+    ok('Every replacement of an order gets a different OTP', new Set(otps).size === otps.length, `${otps.length} codes`);
+    await db.query(`UPDATE orders SET order_status = 'cancelled' WHERE replacement_for = $1 AND id <> $2`, [o.id, r1.id]);
+    ok('The staff result of creating a replacement does not contain the OTP', !JSON.stringify(rep).includes('otp'));
+    await expectError('Customers cannot generate or read codes through the helper', async () =>
+      as(cust, `SELECT qb_secure_delivery_otp($1)`, [o.id]), 'permission denied');
+    await assign(r1.id);
+    await as(riderUser, `SELECT set_delivery_stage($1, 'picked_up')`, [r1.id]);
+    ok('The original order\'s OTP does not work for the replacement', (await verify(r1.id, oOtp)).success === false);
+    ok('The failed try counts on the replacement only', (await row(r1.id)).otp_attempts === 1 && (await row(o.id)).otp_attempts === 0);
+    const rv = (await as(riderUser, `SELECT * FROM rider_orders_view WHERE id = $1`, [r1.id])).rows[0];
+    ok('The rider sees the replacement as its own order, linked to the original, without the OTP',
+       rv.order_number === r1.order_number && rv.replacement_for === o.id && rv.original_order_number === o.order_number && !('delivery_otp' in rv));
+
+    // Customer-facing numbers
+    const chatNo = async (uid) => (await as(uid, `SELECT order_chat($1) AS r`, [r1.id])).rows[0].r.order_number;
+    ok('Delivery chat: the customer sees the original number, the rider the replacement number',
+       await chatNo(cust) === o.order_number && await chatNo(riderUser) === r1.order_number);
+    await as(riderUser, `SELECT send_order_chat($1, 'At the gate')`, [r1.id]);
+    const un = (await as(cust, `SELECT my_order_chat_unread() AS r`)).rows[0].r.find(x => x.order_id === r1.id);
+    ok('Unread chat badges name the original order for the customer', un.order_number === o.order_number && un.unread === 1);
+    ok('The replacement is delivered with its own OTP', (await verify(r1.id, r1.delivery_otp)).success === true);
+
+    // Ratings and tips stay on the original
+    await expectError('A replacement cannot be rated', async () =>
+      as(cust, `SELECT submit_order_review($1, $2::jsonb)`, [r1.id, JSON.stringify({ rating: 5, tags: [] })]), 'REPLACEMENT_ORDER');
+    await as(cust, `SELECT submit_order_review($1, $2::jsonb)`, [o.id, JSON.stringify({ rating: 5, tags: [] })]);
+    ok('…the original still can', (await db.query(`SELECT count(*)::int n FROM rider_reviews WHERE order_id = $1`, [o.id])).rows[0].n === 1);
+    const tip = (id) => db.query(`SELECT qb_tip_prepare($1, $2, 20, 'test') AS r`, [cust, id]).then(r => r.rows[0].r);
+    await expectError('A replacement cannot be tipped', async () => tip(r1.id), 'REPLACEMENT_ORDER');
+    ok('…the original still can', !!(await tip(o.id)).tip_id);
+
+    // Something wrong with the replacement itself
+    const tkR = await ticket(cust, r1.id);
+    const tkRow = (await db.query(`SELECT subject FROM support_tickets WHERE id = $1`, [tkR.ticket_id])).rows[0];
+    const mineT = (await as(cust, `SELECT my_support_tickets() AS r`)).rows[0].r.find(t => t.id === tkR.ticket_id);
+    const custT = (await as(cust, `SELECT support_ticket_thread($1) AS r`, [tkR.ticket_id])).rows[0].r.ticket;
+    const staffT = (await as(staff, `SELECT support_ticket_thread($1) AS r`, [tkR.ticket_id])).rows[0].r.ticket;
+    ok('A ticket about a replacement names the original order for the customer, the replacement for staff',
+       tkRow.subject.endsWith(`${o.order_number} (replacement)`) && mineT.order_number === o.order_number
+       && custT.order_number === o.order_number && staffT.order_number === r1.order_number);
+    ok('Ordinary ticket subjects are unchanged', (await db.query(`SELECT subject FROM support_tickets WHERE id = $1`, [tk.ticket_id])).rows[0].subject.endsWith(o.order_number));
+    const rr = await row((await resolve(tkR.ticket_id, 'replacement', (await items(r1.id))[0].id)).replacement_order_id);
+    ok('A replacement of a replacement still belongs to the first order', rr.replacement_for === r1.id && rr.original_order_number === o.order_number);
+    await as(cust, `SELECT cancel_my_order($1, 'Not needed')`, [rr.id]);
+    const rrc = await row(rr.id);
+    ok('Cancelling a free replacement is never recorded as a refund',
+       rrc.order_status === 'cancelled' && rrc.refund_status === 'none' && rrc.payment_status === 'captured', `${rrc.payment_status}/${rrc.refund_status}`);
+
+    // 3. Refund completed only after actual payment confirmation
+    const ref = await resolve(tk.ticket_id, 'refund', line.id);
+    const r0 = (await refunds(cust)).find(x => x.id === ref.id);
+    ok('An approved refund is "due" for the customer, not refunded', r0.state === 'due' && r0.order_id === o.id && r0.completed_at === null);
+    await expectError('A UPI refund needs the transaction id', async () =>
+      as(staff, `SELECT mark_refund_paid($1, 'upi', '  ')`, [ref.id]), 'REFERENCE_REQUIRED');
+    await expectError('…and so does a bank transfer', async () =>
+      as(staff, `SELECT mark_refund_paid($1, 'bank')`, [ref.id]), 'REFERENCE_REQUIRED');
+    ok('A refused confirmation leaves the refund due', (await refunds(cust)).find(x => x.id === ref.id).state === 'due');
+    await expectError('The database refuses a completed refund without a payment record', async () =>
+      db.query(`UPDATE ticket_resolutions SET status = 'completed' WHERE id = $1`, [ref.id]), 'ticket_refund_completed_needs_payment');
+    await as(staff, `SELECT mark_refund_paid($1, 'upi', '4365DEMO771')`, [ref.id]);
+    const r2 = (await refunds(cust)).find(x => x.id === ref.id);
+    ok('After staff record the payment the customer sees it as refunded, with the reference',
+       r2.state === 'refunded' && r2.payout_reference === '4365DEMO771' && !!r2.completed_at);
+    const cash = await resolve(tk.ticket_id, 'refund', line.id);
+    await as(staff, `SELECT mark_refund_paid($1, 'cash')`, [cash.id]);
+    ok('A cash refund needs no transaction id', (await refunds(cust)).find(x => x.id === cash.id).state === 'refunded');
+
+    const on = await order(other, [{ variant_id: milk.id, quantity: 1 }], { item_total: mp, grand_total: mp, payment_method: 'razorpay', payment_status: 'captured' });
+    await db.query(`UPDATE orders SET order_status = 'delivered' WHERE id = $1`, [on.id]);
+    const tkO = await ticket(other, on.id);
+    const refO = await resolve(tkO.ticket_id, 'refund', (await items(on.id))[0].id);
+    await as(staff, `SELECT mark_refund_paid($1, 'simulated')`, [refO.id]);
+    const tr = await refunds(other);
+    ok('A Test Mode refund is never shown as refunded', tr.length === 1 && tr[0].state === 'test_recorded' && tr[0].is_real_money === false);
+    ok('Customers see only the refunds on their own orders', !(await refunds(cust)).some(x => x.id === refO.id));
+    await expectError('Anon cannot read refunds', async () => refunds(null), 'permission denied');
+    }
+
     console.log('\n7. Invariants over everything above');
     const inv = (await db.query(`
       SELECT

@@ -5,6 +5,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
+import '../../../shared_widgets/replacement_tag.dart';
 import '../../order_chat/order_chat_widgets.dart';
 import '../../order_chat/private_contact_sheet.dart';
 import '../controllers/rider_session.dart';
@@ -125,7 +126,10 @@ AppBar _flowAppBar(BuildContext context, String title, OrderModel order) => AppB
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title),
-          Text(order.orderNumber, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
+          Text([order.orderNumber, if (order.replacementLabel != null) order.replacementLabel!].join(' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
         ],
       ),
       actions: [
@@ -326,7 +330,7 @@ class _NewDeliveryRequestScreenState extends State<NewDeliveryRequestScreen> {
                   const SizedBox(width: 8),
                   Expanded(child: _chip(Icons.schedule_rounded, eta != null ? '~$eta min' : '${o.estimatedDeliveryMinutes} min ETA')),
                   const SizedBox(width: 8),
-                  Expanded(child: _chip(Icons.payments_outlined, o.isCod ? 'COD ${qbRupees(o.grandTotal)}' : 'Prepaid')),
+                  Expanded(child: _chip(Icons.payments_outlined, o.isCod ? 'COD ${qbRupees(o.grandTotal)}' : (o.isFreeOfCharge ? 'Free' : 'Prepaid'))),
                 ],
               ),
               const SizedBox(height: 8),
@@ -536,7 +540,7 @@ class RiderOrderDetailsScreen extends StatelessWidget {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            d.isCod ? 'Cash on delivery — collect ${qbRupees(d.grandTotal)} from customer' : 'Paid online — do not collect cash',
+                            d.isCod ? 'Cash on delivery — collect ${qbRupees(d.grandTotal)} from customer' : (d.isFreeOfCharge ? 'Free replacement — do not collect cash' : 'Paid online — do not collect cash'),
                             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: d.isCod ? AppColors.accentInk : AppColors.primaryDeep),
                           ),
                         ),
@@ -687,6 +691,7 @@ class StorePickupScreen extends StatelessWidget {
                     child: Text(o.orderNumber,
                         style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, letterSpacing: 1, color: AppColors.primaryDark)),
                   ),
+                  ReplacementTag(o),
                 ],
               ),
             ),
@@ -695,7 +700,7 @@ class StorePickupScreen extends StatelessWidget {
               children: [
                 Expanded(child: _pickupFact(Icons.shopping_basket_outlined, 'Items', _itemCount(o) > 0 ? '${_itemCount(o)}' : '—')),
                 const SizedBox(width: 10),
-                Expanded(child: _pickupFact(Icons.payments_outlined, o.isCod ? 'Collect (COD)' : 'Payment', o.isCod ? qbRupees(o.grandTotal) : 'Prepaid')),
+                Expanded(child: _pickupFact(Icons.payments_outlined, o.isCod ? 'Collect (COD)' : 'Payment', o.isCod ? qbRupees(o.grandTotal) : (o.isFreeOfCharge ? 'Free' : 'Prepaid'))),
                 const SizedBox(width: 10),
                 Expanded(child: _pickupFact(Icons.schedule_rounded, 'Ordered', qbTime(o.createdAt))),
               ],

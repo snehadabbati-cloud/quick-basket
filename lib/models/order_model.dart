@@ -117,6 +117,12 @@ class OrderModel {
   final int otpAttempts;
   final DateTime? otpExpiresAt;
 
+  /// The order this one replaces (database relationship), or null.
+  final String? replacementFor;
+
+  /// Number of the order the customer placed. Display only.
+  final String? originalOrderNumber;
+
   OrderModel({
     required this.id,
     required this.orderNumber,
@@ -151,12 +157,35 @@ class OrderModel {
     this.deliveredAt,
     this.otpAttempts = 0,
     this.otpExpiresAt,
+    this.replacementFor,
+    this.originalOrderNumber,
   }) : createdAt = createdAt ?? DateTime.now();
 
   bool get isCod =>
       paymentMethod.toLowerCase() == 'cod' ||
       paymentMethod.toLowerCase().contains('cash');
-  bool get isPaidOnline => !isCod;
+  bool get isPaidOnline => !isCod && !isFreeOfCharge;
+
+  /// A replacement sent by support. Decided by the database relationship only,
+  /// never by the order number.
+  bool get isReplacement => replacementFor != null;
+
+  /// Nothing was paid, so there is nothing to collect or refund.
+  bool get isFreeOfCharge => isReplacement || paymentMethod.toLowerCase() == 'replacement';
+
+  /// "Replacement for QB-833409", or null for ordinary orders.
+  String? get replacementLabel =>
+      isReplacement ? 'Replacement for ${originalOrderNumber ?? 'an earlier order'}' : null;
+
+  /// Payment status for staff. Cancelling marks the payment as 'refunded'
+  /// straight away; it only reads as refunded once the refund is processed.
+  String get paymentStatusLabel =>
+      paymentStatus.toLowerCase() == 'refunded' && (refundStatus ?? '').toLowerCase() != 'processed'
+          ? 'REFUND DUE'
+          : paymentStatus.toUpperCase();
+
+  /// "Cash on Delivery", "UPI / Card" or "Free replacement".
+  String get paymentLabel => isFreeOfCharge ? 'Free replacement' : (isCod ? 'Cash on Delivery' : 'UPI / Card');
 
   /// Returns an application-level sanitized copy of this order for the Rider Interface.
   /// The plain-text delivery OTP is stripped to guarantee confidential doorstep verification.
@@ -170,6 +199,9 @@ class OrderModel {
   String get refundStatusMessage {
     if (isCod) {
       return 'No payment was collected for this order.';
+    }
+    if (isFreeOfCharge) {
+      return 'This was a free replacement, so there is nothing to refund.';
     }
     switch ((refundStatus ?? '').toLowerCase().trim()) {
       case 'initiated':
@@ -219,6 +251,8 @@ class OrderModel {
       deliveredAt: json['delivered_at'] != null ? DateTime.tryParse(json['delivered_at'] as String) : null,
       otpAttempts: (json['otp_attempts'] as num?)?.toInt() ?? 0,
       otpExpiresAt: json['otp_expires_at'] != null ? DateTime.tryParse(json['otp_expires_at'] as String) : null,
+      replacementFor: json['replacement_for'] as String?,
+      originalOrderNumber: json['original_order_number'] as String?,
     );
   }
 
@@ -255,6 +289,8 @@ class OrderModel {
       if (deliveredAt != null) 'delivered_at': deliveredAt!.toIso8601String(),
       'otp_attempts': otpAttempts,
       if (otpExpiresAt != null) 'otp_expires_at': otpExpiresAt!.toIso8601String(),
+      if (replacementFor != null) 'replacement_for': replacementFor,
+      if (originalOrderNumber != null) 'original_order_number': originalOrderNumber,
     };
   }
 
@@ -292,6 +328,8 @@ class OrderModel {
     DateTime? deliveredAt,
     int? otpAttempts,
     DateTime? otpExpiresAt,
+    String? replacementFor,
+    String? originalOrderNumber,
     /// `copyWith` cannot set a field to null via `??`. Pass true to explicitly
     /// clear the rider assignment (riderId/name/phone/vehicle, stage, assignedAt,
     /// pickedUpAt) — e.g. when a rider declines a request.
@@ -332,6 +370,51 @@ class OrderModel {
       deliveredAt: deliveredAt ?? this.deliveredAt,
       otpAttempts: otpAttempts ?? this.otpAttempts,
       otpExpiresAt: otpExpiresAt ?? this.otpExpiresAt,
+      replacementFor: replacementFor ?? this.replacementFor,
+      originalOrderNumber: originalOrderNumber ?? this.originalOrderNumber,
     );
+  }
+}
+
+/// The customer's orders with each replacement placed under the order it
+/// belongs to. A replacement of a replacement goes under the first order.
+class GroupedOrders {
+  /// Orders to list. A replacement is listed only if its original is missing.
+  final List<OrderModel> orders;
+  final Map<String, List<OrderModel>> _replacements;
+
+  const GroupedOrders._(this.orders, this._replacements);
+
+  /// Oldest first.
+  List<OrderModel> replacementsOf(String orderId) => _replacements[orderId] ?? const [];
+
+  /// Still on its way: the order itself or one of its replacements.
+  bool isActive(OrderModel o) =>
+      _open(o) || replacementsOf(o.id).any(_open);
+
+  static bool _open(OrderModel o) => o.status != OrderStatus.delivered && o.status != OrderStatus.cancelled;
+
+  factory GroupedOrders.from(List<OrderModel> all) {
+    final byId = {for (final o in all) o.id: o};
+    final listed = <OrderModel>[];
+    final under = <String, List<OrderModel>>{};
+    for (final o in all) {
+      var root = o;
+      final seen = {o.id};
+      while (root.replacementFor != null) {
+        final parent = byId[root.replacementFor];
+        if (parent == null || !seen.add(parent.id)) break;
+        root = parent;
+      }
+      if (identical(root, o)) {
+        listed.add(o);
+      } else {
+        under.putIfAbsent(root.id, () => []).add(o);
+      }
+    }
+    for (final l in under.values) {
+      l.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    }
+    return GroupedOrders._(listed, under);
   }
 }

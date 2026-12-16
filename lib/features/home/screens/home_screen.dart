@@ -258,7 +258,12 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _hasOrdersChanged(List<OrderModel> a, List<OrderModel> b) {
     if (a.length != b.length) return true;
     for (int i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id || a[i].status != b[i].status) {
+      if (a[i].id != b[i].id ||
+          a[i].status != b[i].status ||
+          a[i].riderName != b[i].riderName ||
+          a[i].deliveryStage != b[i].deliveryStage ||
+          a[i].replacementFor != b[i].replacementFor ||
+          a[i].originalOrderNumber != b[i].originalOrderNumber) {
         return true;
       }
     }
@@ -271,6 +276,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!silent && mounted) {
       setState(() => _isLoadingOrders = true);
     }
+    unawaited(SupabaseService().refreshOrderRefunds(force: !silent));
     final orders = await SupabaseService().getUserOrders(userId);
     if (mounted) {
       final changed = _hasOrdersChanged(_userOrders, orders);
@@ -2148,17 +2154,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ------------------------------ Orders ------------------------------------
 
-  List<OrderModel> get _filteredOrders {
-    bool isActive(OrderModel o) => o.status != OrderStatus.delivered && o.status != OrderStatus.cancelled;
-    switch (_ordersFilter) {
-      case 'active':
-        return _userOrders.where(isActive).toList();
-      case 'past':
-        return _userOrders.where((o) => !isActive(o)).toList();
-      default:
-        return _userOrders;
-    }
-  }
+  /// Orders to list; replacements sit inside the order they belong to.
+  List<OrderModel> _filterOrders(GroupedOrders grouped) => switch (_ordersFilter) {
+        'active' => grouped.orders.where(grouped.isActive).toList(),
+        'past' => grouped.orders.where((o) => !grouped.isActive(o)).toList(),
+        _ => grouped.orders,
+      };
 
   Widget _buildOrdersTab() {
     final desktop = Responsive.isDesktop(context);
@@ -2224,7 +2225,8 @@ class _HomeScreenState extends State<HomeScreen> {
         subtitle: 'When you place an order, it will appear here with live 12-min tracking and 1-click reorder.',
       );
     } else {
-      final orders = _filteredOrders;
+      final grouped = GroupedOrders.from(_userOrders);
+      final orders = _filterOrders(grouped);
       body = RefreshIndicator(
         onRefresh: _loadUserOrders,
         color: AppColors.primary,
@@ -2242,6 +2244,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           order: order,
                           onReorder: () => _reorderItems(order),
                           onTrack: () => _openTracking(order),
+                          replacements: grouped.replacementsOf(order.id),
+                          onTrackReplacement: _openTracking,
                         ))
                     .toList(),
               ),

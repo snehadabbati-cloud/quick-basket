@@ -18,6 +18,7 @@ import '../models/review_models.dart';
 import '../models/tip_models.dart';
 import '../models/support_models.dart';
 import '../models/order_chat_models.dart';
+import '../models/resolution_models.dart';
 import '../core/config/delivery_config.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
@@ -85,6 +86,16 @@ class SupabaseService {
   }
 
   /// Lookup an order by UUID or order number (#QB-XXXXX)
+  /// Latest database copy of each order this session loaded. Holds orders this
+  /// browser did not create, such as replacements made by support.
+  final Map<String, OrderModel> _knownDbOrders = {};
+
+  OrderModel? latestDatabaseOrder(String orderId) => _knownDbOrders[orderId];
+
+  /// Replacements sent for [orderId], from the orders loaded this session.
+  List<OrderModel> replacementsOf(String orderId) =>
+      GroupedOrders.from({for (final o in _localOrders) o.id: o, ..._knownDbOrders}.values.toList()).replacementsOf(orderId);
+
   OrderModel? getOrderById(String orderIdOrNumber) {
     if (_localOrders.isEmpty) {
       _seedSampleOrder('00000000-0000-0000-0000-000000000000');
@@ -1413,7 +1424,9 @@ class SupabaseService {
         a.riderId != b.riderId ||
         a.pickedUpAt != b.pickedUpAt ||
         a.deliveredAt != b.deliveredAt ||
-        a.paymentStatus != b.paymentStatus;
+        a.paymentStatus != b.paymentStatus ||
+        a.replacementFor != b.replacementFor ||
+        a.originalOrderNumber != b.originalOrderNumber;
 
     final writing = _orderWritesInFlight > 0;
     var changed = false;
@@ -1423,6 +1436,7 @@ class SupabaseService {
       merged.add(prefs != null ? _syncOrderWithLatestStatus(local, prefs) : local);
     }
     for (final o in dbOrders) {
+      _knownDbOrders[o.id] = o;
       final i = _localOrders.indexWhere((l) => same(o, l));
       final local = i == -1 ? null : _localOrders[i];
       // Keep the local item list only when the database row came without items.
@@ -2721,6 +2735,111 @@ class SupabaseService {
   }
 
   // ==========================================
+  // TICKET RESOLUTIONS: replacement and refund (staff; rules enforced in
+  // supabase/migrations/20261210000000_ticket_resolutions.sql)
+  // ==========================================
+
+  InventoryException _resolutionError(Object e) {
+    if (e is PostgrestException && (e.code == 'PGRST202' || e.message.contains('Could not find the function'))) {
+      return const InventoryException('NOT_READY', 'Replacements and refunds are not set up on the server yet.');
+    }
+    return _supportError(e);
+  }
+
+  Future<ResolutionOptions> getResolutionOptions(String ticketId) async {
+    _requireSupport();
+    try {
+      final res = await client.rpc('ticket_resolution_options', params: {'p_ticket_id': ticketId});
+      return ResolutionOptions.fromJson(Map<String, dynamic>.from(res as Map));
+    } catch (e) {
+      throw _resolutionError(e);
+    }
+  }
+
+  /// Sends a free replacement or approves a refund. Returns the replacement
+  /// order number (replacement) or null.
+  Future<String?> resolveSupportTicket({
+    required String ticketId,
+    required String kind,
+    required List<ResolutionPick> items,
+    String? note,
+  }) async {
+    _requireSupport();
+    try {
+      final res = await client.rpc('resolve_support_ticket', params: {
+        'p_ticket_id': ticketId,
+        'p_kind': kind,
+        'p_items': [for (final i in items) i.toJson()],
+        'p_note': (note ?? '').trim().isEmpty ? null : note!.trim(),
+      });
+      supportNotifier.value++;
+      if (kind == 'replacement') {
+        // The new order shows on the orders board.
+        _notifyOrdersChanged();
+      }
+      return (res as Map)['replacement_order_number']?.toString();
+    } catch (e) {
+      throw _resolutionError(e);
+    }
+  }
+
+  /// The signed-in customer's refunds, by order id. Empty until loaded.
+  final ValueNotifier<Map<String, List<OrderRefund>>> orderRefundsNotifier = ValueNotifier(const {});
+  DateTime? _refundsLoadedAt;
+  String? _refundsUserId;
+
+  /// Reloads the customer's refunds, at most every 10 seconds unless [force].
+  Future<void> refreshOrderRefunds({bool force = false}) async {
+    final uid = _isInitialized ? client.auth.currentUser?.id : null;
+    if (uid != _refundsUserId) {
+      // Another account (or signed out): never show the previous one's refunds.
+      _refundsUserId = uid;
+      _refundsLoadedAt = null;
+      orderRefundsNotifier.value = const {};
+    }
+    if (uid == null) return;
+    final now = DateTime.now();
+    if (!force && _refundsLoadedAt != null && now.difference(_refundsLoadedAt!) < const Duration(seconds: 10)) return;
+    _refundsLoadedAt = now;
+    try {
+      final res = await client.rpc('my_order_refunds') as List<dynamic>;
+      if (uid != _refundsUserId) return;
+      final byOrder = <String, List<OrderRefund>>{};
+      for (final r in res) {
+        final refund = OrderRefund.fromJson(Map<String, dynamic>.from(r as Map));
+        byOrder.putIfAbsent(refund.orderId, () => []).add(refund);
+      }
+      orderRefundsNotifier.value = byOrder;
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading refunds: $e');
+    }
+  }
+
+  Future<void> markRefundPaid({required String resolutionId, required String method, String? reference}) async {
+    _requireSupport();
+    try {
+      await client.rpc('mark_refund_paid', params: {
+        'p_resolution_id': resolutionId,
+        'p_method': method,
+        'p_reference': (reference ?? '').trim().isEmpty ? null : reference!.trim(),
+      });
+      supportNotifier.value++;
+    } catch (e) {
+      throw _resolutionError(e);
+    }
+  }
+
+  Future<void> cancelTicketResolution({required String resolutionId, required String reason}) async {
+    _requireSupport();
+    try {
+      await client.rpc('cancel_ticket_resolution', params: {'p_resolution_id': resolutionId, 'p_reason': reason.trim()});
+      supportNotifier.value++;
+    } catch (e) {
+      throw _resolutionError(e);
+    }
+  }
+
+  // ==========================================
   // RIDER <-> CUSTOMER CHAT (Phase 4; rules enforced in
   // supabase/migrations/20261208000000_order_chat.sql)
   // ==========================================
@@ -3426,6 +3545,8 @@ class SupabaseService {
         deliveredAt: null,
         otpAttempts: current.otpAttempts,
         otpExpiresAt: current.otpExpiresAt,
+        replacementFor: current.replacementFor,
+        originalOrderNumber: current.originalOrderNumber,
       );
       await _setRiderUnassignedMarker(current.id, present: true);
       await _persistCustomOrders();
