@@ -1263,6 +1263,14 @@ async function expectError(name, fn, code) {
     ok('Unread chat badges name the original order for the customer', un.order_number === o.order_number && un.unread === 1);
     ok('The replacement is delivered with its own OTP', (await verify(r1.id, r1.delivery_otp)).success === true);
 
+    // The customer's replacement timeline reads its own recorded history
+    const hist = async (uid, id) => (await as(uid, `SELECT new_status::text s, created_at FROM order_status_history WHERE order_id = $1 ORDER BY created_at`, [id])).rows;
+    const h1 = await hist(cust, r1.id);
+    ok('The customer reads the replacement\'s own status times, in order',
+       JSON.stringify(h1.map(x => x.s)) === JSON.stringify(['placed', 'partner_assigned', 'out_for_delivery', 'delivered']) && h1.every(x => x.created_at),
+       h1.map(x => x.s).join(' > '));
+    ok('Another customer cannot read them', (await hist(other, r1.id)).length === 0);
+
     // Ratings and tips stay on the original
     await expectError('A replacement cannot be rated', async () =>
       as(cust, `SELECT submit_order_review($1, $2::jsonb)`, [r1.id, JSON.stringify({ rating: 5, tags: [] })]), 'REPLACEMENT_ORDER');

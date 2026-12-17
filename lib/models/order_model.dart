@@ -1,3 +1,4 @@
+import '../core/utils/db_time.dart';
 import 'cart_item_model.dart';
 import 'address_model.dart';
 
@@ -236,21 +237,19 @@ class OrderModel {
       deliveryInstructions: json['delivery_instructions'] as String?,
       cancelledBy: json['cancelled_by'] as String?,
       cancellationReason: json['cancellation_reason'] as String?,
-      cancelledAt: json['cancelled_at'] != null ? DateTime.tryParse(json['cancelled_at'] as String) : null,
+      cancelledAt: parseDbTime(json['cancelled_at']),
       refundStatus: json['refund_status'] as String?,
-      createdAt: json['created_at'] != null
-          ? DateTime.tryParse(json['created_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
+      createdAt: parseDbTime(json['created_at']) ?? DateTime.now(),
       riderId: json['rider_id'] as String?,
       riderName: json['rider_name'] as String?,
       riderPhone: json['rider_phone'] as String?,
       riderVehicleNumber: json['rider_vehicle'] as String? ?? json['rider_vehicle_number'] as String?,
       deliveryStage: json['delivery_stage'] as String?,
-      assignedAt: json['assigned_at'] != null ? DateTime.tryParse(json['assigned_at'] as String) : null,
-      pickedUpAt: json['picked_up_at'] != null ? DateTime.tryParse(json['picked_up_at'] as String) : null,
-      deliveredAt: json['delivered_at'] != null ? DateTime.tryParse(json['delivered_at'] as String) : null,
+      assignedAt: parseDbTime(json['assigned_at']),
+      pickedUpAt: parseDbTime(json['picked_up_at']),
+      deliveredAt: parseDbTime(json['delivered_at']),
       otpAttempts: (json['otp_attempts'] as num?)?.toInt() ?? 0,
-      otpExpiresAt: json['otp_expires_at'] != null ? DateTime.tryParse(json['otp_expires_at'] as String) : null,
+      otpExpiresAt: parseDbTime(json['otp_expires_at']),
       replacementFor: json['replacement_for'] as String?,
       originalOrderNumber: json['original_order_number'] as String?,
     );

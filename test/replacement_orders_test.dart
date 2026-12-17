@@ -108,7 +108,7 @@ void main() {
         ),
       );
       expect(find.text('Order #QB-833409'), findsOneWidget);
-      expect(find.text('Replacement on the way'), findsOneWidget);
+      expect(find.text('Out for Delivery'), findsOneWidget);
       expect(find.textContaining('-R1'), findsNothing);
       await tester.tap(find.byKey(const Key('track-replacement-r')));
       expect(tracked?.id, 'r');

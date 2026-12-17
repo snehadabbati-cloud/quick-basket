@@ -6,6 +6,7 @@ import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../screens/order_tracking_screen.dart';
 import 'order_resolutions.dart';
+import 'order_timeline.dart';
 import 'rate_order_sheet.dart';
 import 'tip_rider_card.dart';
 import '../../support/support_widgets.dart';
@@ -70,7 +71,7 @@ class OrderCard extends StatelessWidget {
                   ],
                 ),
               ),
-              QbPill(label: order.status.displayName, background: style.background, foreground: style.foreground),
+              QbPill(label: order.isReplacement ? replacementStatusLabel(order.status) : order.status.displayName, background: style.background, foreground: style.foreground),
             ],
           ),
           const SizedBox(height: 12),
@@ -184,7 +185,7 @@ class OrderCard extends StatelessWidget {
                       child: Text(_title,
                           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
                     ),
-                    QbPill(label: order.status.displayName, background: style.background, foreground: style.foreground),
+                    QbPill(label: order.isReplacement ? replacementStatusLabel(order.status) : order.status.displayName, background: style.background, foreground: style.foreground),
                   ],
                 ),
                 const SizedBox(height: 4),

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import '../core/utils/db_time.dart';
 
 /// Operational availability status for a Delivery Partner
 enum DeliveryPartnerStatus {
@@ -114,12 +115,8 @@ class DeliveryPartnerModel {
       ratingCount: (json['rating_count'] as num?)?.toInt(),
       totalDeliveries: (json['total_deliveries'] as num?)?.toInt() ?? 0,
       activeOrderId: json['active_order_id'] as String?,
-      createdAt: json['created_at'] != null
-          ? DateTime.tryParse(json['created_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
-      updatedAt: json['updated_at'] != null
-          ? DateTime.tryParse(json['updated_at'] as String)
-          : null,
+      createdAt: parseDbTime(json['created_at']) ?? DateTime.now(),
+      updatedAt: parseDbTime(json['updated_at']),
     );
   }
 
@@ -139,8 +136,8 @@ class DeliveryPartnerModel {
       if (ratingCount != null) 'rating_count': ratingCount,
       'total_deliveries': totalDeliveries,
       if (activeOrderId != null) 'active_order_id': activeOrderId,
-      'created_at': createdAt.toIso8601String(),
-      if (updatedAt != null) 'updated_at': updatedAt!.toIso8601String(),
+      'created_at': dbTime(createdAt),
+      if (updatedAt != null) 'updated_at': dbTime(updatedAt!),
     };
   }
 

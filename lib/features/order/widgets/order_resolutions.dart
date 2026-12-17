@@ -5,15 +5,7 @@ import '../../../models/resolution_models.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../../support/support_widgets.dart';
-
-/// Customer wording for a replacement delivery.
-String replacementStatusText(OrderModel r) => switch (r.status) {
-      OrderStatus.delivered => 'Replacement delivered',
-      OrderStatus.cancelled => 'Replacement cancelled',
-      OrderStatus.outForDelivery => 'Replacement on the way',
-      OrderStatus.partnerAssigned => 'Replacement · delivery partner assigned',
-      _ => 'Replacement being packed',
-    };
+import 'order_timeline.dart';
 
 bool _isOpen(OrderModel o) => o.status != OrderStatus.delivered && o.status != OrderStatus.cancelled;
 
@@ -51,7 +43,7 @@ class OrderResolutionSummary extends StatelessWidget {
                 _line(
                   Icons.autorenew_rounded,
                   _replacementColor(r),
-                  replacementStatusText(r),
+                  replacementStatusLabel(r.status),
                   trackKey: Key('track-replacement-${r.id}'),
                   onTrack: _isOpen(r) ? () => onTrack(r) : null,
                 ),
@@ -135,7 +127,7 @@ class OrderResolutionSection extends StatelessWidget {
     return _row(
       Icons.autorenew_rounded,
       _replacementColor(r),
-      replacementStatusText(r),
+      replacementStatusLabel(r.status),
       [if (items.isNotEmpty) items, 'Free of charge · ${qbFriendlyDate(r.createdAt)}'],
       action: _isOpen(r)
           ? OutlinedButton(onPressed: () => onTrack(r), child: const Text('Track replacement'))

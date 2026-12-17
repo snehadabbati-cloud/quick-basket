@@ -20,6 +20,8 @@ import '../models/support_models.dart';
 import '../models/order_chat_models.dart';
 import '../models/resolution_models.dart';
 import '../core/config/delivery_config.dart';
+import '../core/utils/db_time.dart';
+import '../features/order/widgets/order_timeline.dart';
 import '../features/rider/data/test_rider_fixtures.dart';
 import 'mock_data_service.dart';
 
@@ -233,7 +235,7 @@ class SupabaseService {
           'full_name': fullName,
           'phone_number': phoneNumber,
           if (email != null && email.isNotEmpty) 'email': email,
-          'updated_at': DateTime.now().toIso8601String(),
+          'updated_at': dbTime(DateTime.now()),
         },
         onConflict: 'id',
       );
@@ -1394,7 +1396,7 @@ class SupabaseService {
         order.paymentStatus;
 
     final latestStatus = savedStatus != null ? OrderStatusExtension.fromString(savedStatus) : order.status;
-    final parsedAt = atStr != null ? DateTime.tryParse(atStr) : order.cancelledAt;
+    final parsedAt = atStr != null ? parseDbTime(atStr) : order.cancelledAt;
 
     return order.copyWith(
       status: latestStatus,
@@ -2069,7 +2071,7 @@ class SupabaseService {
     if (isCancelled) {
       if (cancelledBy != null) updateData['cancelled_by'] = cancelledBy;
       if (cancellationReason != null) updateData['cancellation_reason'] = cancellationReason;
-      updateData['cancelled_at'] = (cancelledAt ?? DateTime.now()).toIso8601String();
+      updateData['cancelled_at'] = dbTime(cancelledAt ?? DateTime.now());
     }
     if (paymentStatus != null) updateData['payment_status'] = paymentStatus;
     if (refundStatus != null) updateData['refund_status'] = refundStatus;
@@ -2100,6 +2102,26 @@ class SupabaseService {
       notifyInventoryChanged();
     }
     return true;
+  }
+
+  /// When each status of a database order was really reached. Null if it could
+  /// not be loaded (offline, or an order kept only in this browser).
+  Future<Map<OrderStatus, DateTime>?> getOrderStatusTimes(String orderId) async {
+    if (!_isInitialized || !_isUuid(orderId)) return null;
+    try {
+      final rows = await client
+          .from('order_status_history')
+          .select('new_status, created_at')
+          .eq('order_id', orderId)
+          .order('created_at') as List<dynamic>;
+      return statusTimesFromHistory([
+        for (final r in rows)
+          if (parseDbTime((r as Map)['created_at']) case final at?) ('${r['new_status']}', at),
+      ]);
+    } catch (e) {
+      debugPrint('[SupabaseService] Error loading status times: $e');
+      return null;
+    }
   }
 
   /// Get the latest order status across browser tabs (via shared storage) and DB
@@ -3085,7 +3107,7 @@ class SupabaseService {
       'category_id': categoryId,
       'description': description,
       if (imageUrl.isNotEmpty) 'image_url': imageUrl,
-      'updated_at': DateTime.now().toIso8601String(),
+      'updated_at': dbTime(DateTime.now()),
     }).eq('id', product.id);
 
     if (product.variants.isEmpty) return;
@@ -3095,7 +3117,7 @@ class SupabaseService {
       'mrp': mrp,
       'selling_price': sellingPrice,
       'sku': (sku == null || sku.isEmpty) ? v.sku : sku,
-      'updated_at': DateTime.now().toIso8601String(),
+      'updated_at': dbTime(DateTime.now()),
     }).eq('id', v.id);
 
     if (shelfStock != null && !product.isSharedStock && shelfStock != v.shelfQuantity) {
@@ -3439,8 +3461,8 @@ class SupabaseService {
           'rider_phone': null,
           'rider_vehicle': rider.vehicleNumber,
           'delivery_stage': 'assigned',
-          'assigned_at': now.toIso8601String(),
-          'updated_at': now.toIso8601String(),
+          'assigned_at': dbTime(now),
+          'updated_at': dbTime(now),
         };
 
         if (_isUuid(cleanId)) {
@@ -3452,7 +3474,7 @@ class SupabaseService {
         await client.from('delivery_partners').update({
           'status': 'busy',
           'active_order_id': cleanId,
-          'updated_at': now.toIso8601String(),
+          'updated_at': dbTime(now),
         }).eq('id', rider.id);
       } catch (e) {
         debugPrint('[SupabaseService] Error assigning rider in DB: $e');
