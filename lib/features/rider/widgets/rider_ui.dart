@@ -3,6 +3,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../models/order_model.dart';
 import '../../../shared_widgets/qb_ui.dart';
+import '../../../shared_widgets/replacement_tag.dart';
 import 'rider_helpers.dart';
 
 final double _perDelivery = DeliveryConfig.defaultPerDeliveryEarning;
@@ -570,6 +571,7 @@ class RDeliveryTile extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
+                ReplacementTag(d, padding: const EdgeInsets.only(top: 4)),
                 const SizedBox(height: 2),
                 Text(timeLabel, style: const TextStyle(fontSize: 11, color: AppColors.textMuted)),
               ],

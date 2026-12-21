@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/utils/db_time.dart';
 import '../../../core/utils/image_upload_helper.dart';
 import '../../../models/delivery_partner_model.dart';
 import '../../../services/supabase_service.dart';
@@ -151,7 +152,7 @@ class RiderProfileRepository {
           'rider_ref': r.id,
           'phone': r.phone,
           ...data.toRow(),
-          'updated_at': DateTime.now().toIso8601String(),
+          'updated_at': dbTime(DateTime.now()),
         }, onConflict: 'user_id');
         return;
       } catch (e) {
@@ -178,7 +179,7 @@ class RiderProfileRepository {
         result[type] = RiderDocument(
           type,
           m['status'] as String? ?? 'pending',
-          uploadedAt: DateTime.tryParse(m['uploaded_at'] as String? ?? ''),
+          uploadedAt: parseDbTime(m['uploaded_at']),
           note: m['review_note'] as String?,
         );
       }
@@ -203,7 +204,7 @@ class RiderProfileRepository {
         'doc_type': docType,
         'storage_path': path,
         'status': 'pending',
-        'uploaded_at': DateTime.now().toIso8601String(),
+        'uploaded_at': dbTime(DateTime.now()),
       }, onConflict: 'user_id,doc_type');
       return true;
     } catch (e) {

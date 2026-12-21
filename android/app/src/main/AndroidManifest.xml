@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Release builds need this to reach Supabase and Razorpay (debug/profile
+         manifests already add it). -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="quick_basket"
         android:name="${applicationName}"

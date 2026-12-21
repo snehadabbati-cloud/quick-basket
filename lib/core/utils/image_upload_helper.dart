@@ -9,5 +9,9 @@ class ImageFileResult {
 }
 
 class ImageUploadHelper {
-  static Future<ImageFileResult?> pickImage() => impl.pickImageImpl();
+  /// Lets the user choose a photo. On Android / iOS [fromCamera] opens the
+  /// camera instead of the gallery; on the web the browser's file picker is
+  /// used (phones' browsers offer the camera there themselves).
+  /// Returns null when the user cancels.
+  static Future<ImageFileResult?> pickImage({bool fromCamera = false}) => impl.pickImageImpl(fromCamera: fromCamera);
 }

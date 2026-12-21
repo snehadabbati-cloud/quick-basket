@@ -26,6 +26,7 @@ import '../../cart/widgets/delivery_instructions_selector.dart';
 import '../../address/screens/address_picker_sheet.dart';
 import '../../order/screens/order_tracking_screen.dart';
 import '../../order/widgets/order_card.dart';
+import '../../support/support_widgets.dart';
 
 /// Quick Basket Home Screen conforming to PRD Section 4.3
 ///
@@ -257,7 +258,12 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _hasOrdersChanged(List<OrderModel> a, List<OrderModel> b) {
     if (a.length != b.length) return true;
     for (int i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id || a[i].status != b[i].status) {
+      if (a[i].id != b[i].id ||
+          a[i].status != b[i].status ||
+          a[i].riderName != b[i].riderName ||
+          a[i].deliveryStage != b[i].deliveryStage ||
+          a[i].replacementFor != b[i].replacementFor ||
+          a[i].originalOrderNumber != b[i].originalOrderNumber) {
         return true;
       }
     }
@@ -270,6 +276,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!silent && mounted) {
       setState(() => _isLoadingOrders = true);
     }
+    unawaited(SupabaseService().refreshOrderRefunds(force: !silent));
     final orders = await SupabaseService().getUserOrders(userId);
     if (mounted) {
       final changed = _hasOrdersChanged(_userOrders, orders);
@@ -548,7 +555,18 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _checkoutOpen = true);
   }
 
+  /// Orders belong to a signed-in customer, so they can track and cancel them
+  /// (the database refuses orders without a login). Browsing and the cart
+  /// stay open to guests. Offline demo mode has no accounts.
+  bool get _signInRequiredToOrder =>
+      SupabaseService().isInitialized && SupabaseService().currentUser == null;
+
   Future<void> _executeOrderPlacement(String paymentMethod) async {
+    if (_signInRequiredToOrder) {
+      _showCartSnackBar('Please sign in to place your order. Your cart is saved.');
+      _openLogin();
+      return;
+    }
     final effectiveAddress = _selectedAddress ?? _defaultAddress;
     final user = SupabaseService().currentUser;
     final userId = user?.id ?? '00000000-0000-0000-0000-000000000000';
@@ -636,17 +654,18 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (e) {
       if (mounted) {
         setState(() => _isPlacingOrder = false);
-        _showCartSnackBar('Order error: $e');
+        // Long enough to read why the order was refused.
+        _showCartSnackBar('Order not placed: $e', seconds: 6);
       }
     }
   }
 
-  void _showCartSnackBar(String message) {
+  void _showCartSnackBar(String message, {int seconds = 1}) {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        duration: const Duration(seconds: 1),
+        duration: Duration(seconds: seconds),
         behavior: SnackBarBehavior.floating,
         width: Responsive.isDesktop(context) ? 420 : null,
         backgroundColor: AppColors.textPrimary,
@@ -828,45 +847,9 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Help & support: the customer's tickets and live chat (Phase 3).
   void _showSupportSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (sheetContext) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text('Help & 24/7 Support', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 4),
-              const Text('We usually respond within 2 minutes.', style: TextStyle(color: AppColors.textSecondary)),
-              const SizedBox(height: 8),
-              for (final opt in const [
-                (Icons.chat_bubble_outline_rounded, 'Chat with us', 'Connecting you to a support agent…'),
-                (Icons.call_outlined, 'Call support', 'Calling Quick Basket support…'),
-                (Icons.mail_outline_rounded, 'Email us', 'Opening email to support@quickbasket.in…'),
-              ])
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: CircleAvatar(
-                    backgroundColor: AppColors.primaryLight,
-                    child: Icon(opt.$1, color: AppColors.primary),
-                  ),
-                  title: Text(opt.$2, style: const TextStyle(fontWeight: FontWeight.w700)),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    _showCartSnackBar(opt.$3);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
+    CustomerSupport.openMyTickets(context);
   }
 
   void _showAbout() {
@@ -2135,6 +2118,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
+    final needsSignIn = _signInRequiredToOrder;
     return ElevatedButton(
       onPressed: _isPlacingOrder ? null : () => _executeOrderPlacement(_paymentMethod),
       style: ElevatedButton.styleFrom(
@@ -2144,7 +2128,9 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       child: _isPlacingOrder
           ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-          : Text('Place Order · ₹${_grandTotal.toStringAsFixed(0)}'),
+          : Text(needsSignIn
+              ? 'Sign in to place order · ₹${_grandTotal.toStringAsFixed(0)}'
+              : 'Place Order · ₹${_grandTotal.toStringAsFixed(0)}'),
     );
   }
 
@@ -2168,17 +2154,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ------------------------------ Orders ------------------------------------
 
-  List<OrderModel> get _filteredOrders {
-    bool isActive(OrderModel o) => o.status != OrderStatus.delivered && o.status != OrderStatus.cancelled;
-    switch (_ordersFilter) {
-      case 'active':
-        return _userOrders.where(isActive).toList();
-      case 'past':
-        return _userOrders.where((o) => !isActive(o)).toList();
-      default:
-        return _userOrders;
-    }
-  }
+  /// Orders to list; replacements sit inside the order they belong to.
+  List<OrderModel> _filterOrders(GroupedOrders grouped) => switch (_ordersFilter) {
+        'active' => grouped.orders.where(grouped.isActive).toList(),
+        'past' => grouped.orders.where((o) => !grouped.isActive(o)).toList(),
+        _ => grouped.orders,
+      };
 
   Widget _buildOrdersTab() {
     final desktop = Responsive.isDesktop(context);
@@ -2244,7 +2225,8 @@ class _HomeScreenState extends State<HomeScreen> {
         subtitle: 'When you place an order, it will appear here with live 12-min tracking and 1-click reorder.',
       );
     } else {
-      final orders = _filteredOrders;
+      final grouped = GroupedOrders.from(_userOrders);
+      final orders = _filterOrders(grouped);
       body = RefreshIndicator(
         onRefresh: _loadUserOrders,
         color: AppColors.primary,
@@ -2262,6 +2244,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           order: order,
                           onReorder: () => _reorderItems(order),
                           onTrack: () => _openTracking(order),
+                          replacements: grouped.replacementsOf(order.id),
+                          onTrackReplacement: _openTracking,
                         ))
                     .toList(),
               ),

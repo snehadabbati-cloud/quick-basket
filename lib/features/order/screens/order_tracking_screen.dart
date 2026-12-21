@@ -5,6 +5,13 @@ import '../../../models/order_model.dart';
 import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../widgets/order_card.dart';
+import '../widgets/order_resolutions.dart';
+import '../widgets/order_timeline.dart';
+import '../widgets/rate_order_sheet.dart';
+import '../widgets/tip_rider_card.dart';
+import '../../support/support_widgets.dart';
+import '../../order_chat/order_chat_widgets.dart';
+import '../../order_chat/private_contact_sheet.dart';
 
 /// Live order tracking (PRD 4.10)
 ///
@@ -13,9 +20,13 @@ import '../widgets/order_card.dart';
 class OrderTrackingScreen extends StatefulWidget {
   final OrderModel order;
 
+  /// Recorded step times; tests pass their own.
+  final Future<Map<OrderStatus, DateTime>?> Function(String orderId)? loadTimes;
+
   const OrderTrackingScreen({
     super.key,
     required this.order,
+    this.loadTimes,
   });
 
   @override
@@ -29,13 +40,15 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   Timer? _countdownTimer;
   Timer? _crossTabSyncTimer;
   late OrderStatus _currentStatus;
+  Map<OrderStatus, DateTime> _times = const {};
+  OrderStatus? _timesFor;
+  bool _timesLoading = false;
 
   @override
   void initState() {
     super.initState();
     // Resolve fresh state from SupabaseService
-    final fresh = SupabaseService().getOrderById(widget.order.id) ??
-        SupabaseService().getOrderById(widget.order.orderNumber);
+    final fresh = _latestCopy();
     _activeOrder = fresh ?? widget.order;
     _currentStatus = _activeOrder.status;
     _totalSeconds = _activeOrder.estimatedDeliveryMinutes * 60;
@@ -50,6 +63,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
       _remainingSeconds = _activeOrder.estimatedDeliveryMinutes * 60;
     }
     if (_remainingSeconds > _totalSeconds) _totalSeconds = _remainingSeconds;
+    unawaited(_loadTimes());
 
     // Subscribe to real-time order status notifications from Admin/Store Manager
     SupabaseService().ordersNotifier.addListener(_onOrdersUpdated);
@@ -62,16 +76,19 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
       }
       final latest = await SupabaseService().getLatestOrderStatus(widget.order.orderNumber) ??
           await SupabaseService().getLatestOrderStatus(widget.order.id);
-      final currentOrder = SupabaseService().getOrderById(widget.order.id) ??
-          SupabaseService().getOrderById(widget.order.orderNumber);
+      final currentOrder = _latestCopy();
       if (mounted) {
+        unawaited(_loadTimes());
         if (latest != null && latest != _currentStatus) {
           setState(() {
             _currentStatus = latest;
             _activeOrder = currentOrder ?? _activeOrder.copyWith(status: latest);
             _applyStatusTiming();
           });
-        } else if (currentOrder != null && currentOrder.cancellationReason != _activeOrder.cancellationReason) {
+        } else if (currentOrder != null &&
+            (currentOrder.cancellationReason != _activeOrder.cancellationReason ||
+                currentOrder.riderName != _activeOrder.riderName ||
+                currentOrder.deliveryStage != _activeOrder.deliveryStage)) {
           setState(() {
             _activeOrder = currentOrder;
           });
@@ -91,7 +108,15 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     });
   }
 
+  /// This browser's copy, or the database copy of an order it did not create
+  /// (a replacement is created by support).
+  OrderModel? _latestCopy() =>
+      SupabaseService().getOrderById(widget.order.id) ??
+      SupabaseService().getOrderById(widget.order.orderNumber) ??
+      SupabaseService().latestDatabaseOrder(widget.order.id);
+
   void _applyStatusTiming() {
+    unawaited(_loadTimes());
     if (_currentStatus == OrderStatus.delivered) {
       _remainingSeconds = 0;
       _countdownTimer?.cancel();
@@ -104,8 +129,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   }
 
   void _onOrdersUpdated() {
-    final updated = SupabaseService().getOrderById(widget.order.id) ??
-        SupabaseService().getOrderById(widget.order.orderNumber);
+    final updated = _latestCopy();
     if (updated != null && mounted) {
       setState(() {
         _activeOrder = updated;
@@ -169,7 +193,9 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: const Text('Cancel Order?', style: TextStyle(fontWeight: FontWeight.w800)),
         content: Text(
-          _activeOrder.isCod
+          _activeOrder.isFreeOfCharge
+              ? 'Are you sure you want to cancel this free replacement? Nothing was charged for it.'
+              : _activeOrder.isCod
               ? 'Are you sure you want to cancel this order? No payment was collected for this order. Items will be restocked immediately.'
               : 'Are you sure you want to cancel this order? Your refund will be initiated and items will be restocked immediately.',
           style: const TextStyle(fontSize: 14, height: 1.4),
@@ -196,8 +222,9 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
       );
       if (success && mounted) {
         final isCod = _activeOrder.isCod;
-        final refundStatus = isCod ? 'none' : 'initiated';
-        final paymentStatus = isCod ? 'pending' : 'refunded';
+        final isFree = _activeOrder.isFreeOfCharge;
+        final refundStatus = isCod || isFree ? 'none' : 'initiated';
+        final paymentStatus = isFree ? _activeOrder.paymentStatus : (isCod ? 'pending' : 'refunded');
         setState(() {
           _currentStatus = OrderStatus.cancelled;
           _activeOrder = _activeOrder.copyWith(
@@ -213,10 +240,19 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              isCod
+              isFree
+                  ? 'Replacement cancelled. Nothing was charged for it.'
+                  : isCod
                   ? 'Order $_orderNumber cancelled. No payment was collected.'
                   : 'Order $_orderNumber cancelled. Your refund has been initiated.',
             ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      } else if (!success && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(SupabaseService().lastOrderStatusError ?? 'Could not cancel this order. Please contact support.'),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -227,9 +263,18 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   String get _orderNumber =>
       _activeOrder.orderNumber.startsWith('#') ? _activeOrder.orderNumber : '#${_activeOrder.orderNumber}';
 
+  /// The customer knows a replacement by the order they placed.
+  String get _customerNumber {
+    final n = _activeOrder.originalOrderNumber;
+    return n == null ? _orderNumber : (n.startsWith('#') ? n : '#$n');
+  }
+
+  String get _title =>
+      _activeOrder.isReplacement ? 'Replacement for order $_customerNumber' : 'Order $_orderNumber';
+
   String get _headline {
     if (_isDelivered) return 'Delivered — enjoy!';
-    if (_isCancelled) return 'Order cancelled';
+    if (_isCancelled) return _activeOrder.isReplacement ? 'Replacement cancelled' : 'Order cancelled';
     final mins = (_remainingSeconds / 60).ceil();
     return mins <= 1 ? 'Arriving any moment' : 'Arriving in $mins mins';
   }
@@ -240,92 +285,77 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     return (1 - _remainingSeconds / _totalSeconds).clamp(0.05, 0.98);
   }
 
-  int get _stepIndex {
-    switch (_currentStatus) {
-      case OrderStatus.placed:
-        return 0;
-      case OrderStatus.confirmed:
-        return 1;
-      case OrderStatus.packing:
-      case OrderStatus.partnerAssigned:
-        return 2;
-      case OrderStatus.outForDelivery:
-        return 3;
-      case OrderStatus.delivered:
-        return 5;
-      case OrderStatus.cancelled:
-        return -1;
+  String get _statusLabel => _isCancelled
+      ? (_isCancelledByStore ? 'Cancelled by Store' : 'Cancelled by You')
+      : _activeOrder.isReplacement
+          ? replacementStatusLabel(_currentStatus)
+          : _currentStatus.displayName;
+
+  /// Loads the recorded step times once per status. Runs again on the next
+  /// tick if it fails.
+  Future<void> _loadTimes() async {
+    final status = _currentStatus;
+    if (_timesLoading || _timesFor == status) return;
+    _timesLoading = true;
+    final times = await (widget.loadTimes ?? SupabaseService().getOrderStatusTimes)(_activeOrder.id);
+    _timesLoading = false;
+    if (times == null || !mounted) return;
+    setState(() {
+      _times = times;
+      _timesFor = status;
+    });
+    if (_currentStatus != status) unawaited(_loadTimes());
+  }
+
+  /// Phase 5: the rider's number is never shown. Chat, or call the store.
+  Future<void> _callRider() async {
+    final canChat = SupabaseService().isDatabaseOrder(_activeOrder.id);
+    final choice = await showPrivateContactSheet(context, otherLabel: 'delivery partner', canChat: canChat);
+    if (!mounted || choice == null) return;
+    if (choice == 'chat') {
+      await openOrderChat(context, orderId: _activeOrder.id, title: _activeOrder.riderName);
+    } else if (choice == 'store') {
+      await showStoreSupportCall(context);
     }
   }
 
-  List<(String, String)> get _steps {
-    final t = _activeOrder.createdAt;
-    final eta = t.add(Duration(minutes: _activeOrder.estimatedDeliveryMinutes));
-    final packingSubtitle = _currentStatus == OrderStatus.partnerAssigned && _activeOrder.riderName != null
-        ? 'Partner ${_activeOrder.riderName} assigned'
-        : qbTime(t.add(const Duration(minutes: 2)));
-    final outSubtitle = _activeOrder.riderName != null
-        ? '${qbTime(t.add(const Duration(minutes: 5)))} · ${_activeOrder.riderName} on route'
-        : '${qbTime(t.add(const Duration(minutes: 5)))} · Rider on route';
-    return [
-      ('Order Placed', qbTime(t)),
-      ('Order Confirmed', qbTime(t)),
-      ('Packing at Dark Store', packingSubtitle),
-      ('Out for Delivery', outSubtitle),
-      ('Delivered', _isDelivered ? 'Delivered' : 'Expected by ${qbTime(eta)}'),
-    ];
-  }
-
-  void _callRider() {
-    final name = _activeOrder.riderName ?? 'Delivery Partner';
-    final phone = _activeOrder.riderPhone ?? '+91 98765 43210';
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Calling delivery partner $name ($phone)...'),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
+  /// Real support ticket + chat (Phase 3).
   void _showHelp() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Help with $_orderNumber', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 8),
-              for (final opt in const [
-                (Icons.chat_bubble_outline_rounded, 'Chat with support', 'Connecting you to a support agent…'),
-                (Icons.inventory_2_outlined, 'Item missing or damaged', 'We have logged your report. Our team will call you shortly.'),
-                (Icons.schedule_rounded, 'Order is delayed', 'We have pinged your rider and the store.'),
-              ])
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: CircleAvatar(backgroundColor: AppColors.primaryLight, child: Icon(opt.$1, color: AppColors.primary)),
-                  title: Text(opt.$2, style: const TextStyle(fontWeight: FontWeight.w700)),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(opt.$3)));
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
+    // While a replacement is on its way, help belongs to the original order.
+    // Once it is delivered, the ticket is about the replacement's own items.
+    final parent = _activeOrder.replacementFor;
+    CustomerSupport.openForOrder(
+      context,
+      orderId: parent != null && !_isDelivered ? parent : _activeOrder.id,
+      orderNumber: _customerNumber,
     );
   }
 
   void _viewBill() {
-    OrderCard(order: _activeOrder, onReorder: () => Navigator.pop(context)).showDetails(context);
+    OrderCard(
+      order: _activeOrder,
+      onReorder: () => Navigator.pop(context),
+      replacements: SupabaseService().replacementsOf(_activeOrder.id),
+    ).showDetails(context);
   }
+
+  /// After delivery: what support sent or refunded, then rating and tip. Those
+  /// are only on the order the customer placed, never on its replacements.
+  List<Widget> _afterDelivery(double gap) => [
+        if (!_activeOrder.isReplacement) ...[
+          OrderResolutionSection(
+            orderId: _activeOrder.id,
+            orderNumber: _orderNumber,
+            replacements: SupabaseService().replacementsOf(_activeOrder.id),
+            onTrack: (r) => Navigator.push(context, MaterialPageRoute(builder: (_) => OrderTrackingScreen(order: r))),
+            padding: EdgeInsets.only(bottom: gap),
+          ),
+          OrderRatingCard(order: _activeOrder),
+          SizedBox(height: gap),
+          PostDeliveryTipCard(order: _activeOrder),
+          SizedBox(height: gap),
+        ],
+      ];
 
   @override
   Widget build(BuildContext context) {
@@ -358,7 +388,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                             icon: const Icon(Icons.chevron_left_rounded, color: Colors.white, size: 28),
                           ),
                           Expanded(
-                            child: Text('Order $_orderNumber',
+                            child: Text(_title,
                                 style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
                           ),
                           OutlinedButton(
@@ -380,11 +410,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              _isCancelled
-                                  ? (_isCancelledByStore
-                                      ? 'Cancelled by Store'
-                                      : 'Cancelled by You')
-                                  : _currentStatus.displayName,
+                              _statusLabel,
                               style: TextStyle(color: Colors.white.withValues(alpha: 0.9), fontSize: 13, fontWeight: FontWeight.w600),
                             ),
                             const SizedBox(height: 4),
@@ -406,7 +432,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                     ],
                   ),
                 ),
-                SizedBox(height: 210, child: _RouteMap(riderName: _activeOrder.riderName)),
+                SizedBox(height: 210, child: _RouteMap(riderName: _activeOrder.riderName, status: _currentStatus, stage: _activeOrder.deliveryStage)),
                 Transform.translate(
                   offset: const Offset(0, -18),
                   child: Padding(
@@ -485,6 +511,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                           _riderCard(shadow: true),
                           const SizedBox(height: 12),
                           if (!_isDelivered) ...[_otpCard(), const SizedBox(height: 12)],
+                          if (_isDelivered) ..._afterDelivery(12),
                         ],
                         _timelineCard(),
                         const SizedBox(height: 12),
@@ -527,6 +554,8 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
     String subtitle;
     if (!hasRider) {
       subtitle = 'Dark store is dispatching the nearest partner';
+    } else if (_isDelivered || _activeOrder.deliveryStage == 'delivered') {
+      subtitle = 'Delivered your order · $riderVehicle';
     } else {
       switch (_activeOrder.deliveryStage) {
         case 'out_for_delivery':
@@ -582,12 +611,31 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
               ],
             ),
           ),
+          if (hasRider && SupabaseService().isDatabaseOrder(_activeOrder.id)) ...[
+            OrderChatButton(
+              orderId: _activeOrder.id,
+              title: riderName,
+              builder: (context, onTap, unread) => Material(
+                color: AppColors.primaryLight,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  tooltip: 'Chat with delivery partner',
+                  onPressed: onTap,
+                  icon: OrderChatBadge(
+                    count: unread,
+                    child: const Icon(Icons.chat_bubble_outline_rounded, color: AppColors.primary),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           if (hasRider)
             Material(
               color: AppColors.primaryLight,
               shape: const CircleBorder(),
               child: IconButton(
-                tooltip: 'Call delivery partner',
+                tooltip: 'Contact delivery partner',
                 onPressed: _callRider,
                 icon: const Icon(Icons.call_outlined, color: AppColors.primary),
               ),
@@ -643,19 +691,21 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   }
 
   Widget _timelineCard() {
-    final steps = _steps;
-    final current = _stepIndex;
+    final steps = buildOrderTimeline(_activeOrder, _currentStatus, _times);
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: qbCard(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('Order status', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+          Text(_activeOrder.isReplacement ? 'Replacement status' : 'Order status',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
           const SizedBox(height: 12),
           if (_isCancelled) ...[
             QbPill(
-              label: _isCancelledByStore
+              label: _activeOrder.isReplacement
+                  ? 'Replacement cancelled'
+                  : _isCancelledByStore
                   ? 'This order was cancelled by the store'
                   : 'This order was cancelled by you',
               icon: Icons.cancel_outlined,
@@ -694,13 +744,13 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                             height: 24,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: i <= current ? AppColors.primary : Colors.white,
-                              border: Border.all(color: i <= current ? AppColors.primary : const Color(0xFFC9D3CD), width: 2),
+                              color: steps[i].reached ? AppColors.primary : Colors.white,
+                              border: Border.all(color: steps[i].reached ? AppColors.primary : const Color(0xFFC9D3CD), width: 2),
                             ),
                             alignment: Alignment.center,
-                            child: i < current || (i == current && _isDelivered)
+                            child: steps[i].reached && (!steps[i].current || _isDelivered)
                                 ? const Icon(Icons.check_rounded, size: 14, color: Colors.white)
-                                : i == current
+                                : steps[i].current
                                     ? Container(
                                         width: 8,
                                         height: 8,
@@ -713,7 +763,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                               child: Container(
                                 width: 2,
                                 constraints: const BoxConstraints(minHeight: 20),
-                                color: i < current ? AppColors.primary : const Color(0xFFE2E8E4),
+                                color: steps[i].reached && !steps[i].current ? AppColors.primary : const Color(0xFFE2E8E4),
                               ),
                             ),
                         ],
@@ -727,15 +777,17 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              steps[i].$1,
+                              steps[i].title,
                               style: TextStyle(
                                 fontSize: 14,
-                                fontWeight: i == current ? FontWeight.w800 : FontWeight.w600,
-                                color: i > current ? AppColors.textSecondary : AppColors.textPrimary,
+                                fontWeight: steps[i].current ? FontWeight.w800 : FontWeight.w600,
+                                color: steps[i].reached ? AppColors.textPrimary : AppColors.textSecondary,
                               ),
                             ),
-                            const SizedBox(height: 2),
-                            Text(steps[i].$2, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                            if (steps[i].subtitle.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(steps[i].subtitle, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                            ],
                           ],
                         ),
                       ),
@@ -786,7 +838,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                     Text('$itemCount items · ₹${o.grandTotal.toStringAsFixed(0)}',
                         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
                     Text(
-                      'Paid via ${o.paymentMethod == 'cod' ? 'Cash on Delivery' : 'UPI'} · ${o.address?.type ?? 'Home'}',
+                      '${o.isFreeOfCharge ? 'Free replacement' : 'Paid via ${o.isCod ? 'Cash on Delivery' : 'UPI'}'} · ${o.address?.type ?? 'Home'}',
                       style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                     ),
                   ],
@@ -874,7 +926,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        'Order $_orderNumber · ${_isCancelled ? (_isCancelledByStore ? 'Cancelled by Store' : 'Cancelled by You') : _currentStatus.displayName}',
+                                        '$_title · $_statusLabel',
                                         style: TextStyle(color: Colors.white.withValues(alpha: 0.9), fontSize: 14, fontWeight: FontWeight.w600),
                                       ),
                                       const SizedBox(height: 6),
@@ -925,7 +977,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                   height: 520,
                                   decoration: qbCard(radius: 22),
                                   clipBehavior: Clip.antiAlias,
-                                  child: _RouteMap(large: true, riderName: _activeOrder.riderName),
+                                  child: _RouteMap(large: true, riderName: _activeOrder.riderName, status: _currentStatus, stage: _activeOrder.deliveryStage),
                                 ),
                               ),
                               const SizedBox(width: 20),
@@ -1002,6 +1054,7 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                                       const SizedBox(height: 16),
                                     ],
                                     if (!_isCancelled) ...[_riderCard(), const SizedBox(height: 16)],
+                                    if (_isDelivered) ..._afterDelivery(16),
                                     _timelineCard(),
                                     const SizedBox(height: 16),
                                     _summaryCard(showHelp: true),
@@ -1028,7 +1081,21 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
 class _RouteMap extends StatelessWidget {
   final bool large;
   final String? riderName;
-  const _RouteMap({this.large = false, this.riderName});
+  final OrderStatus? status;
+  final String? stage;
+  const _RouteMap({this.large = false, this.riderName, this.status, this.stage});
+
+  /// Map caption that follows the real order status (it used to always say
+  /// "Rider on the way", even after delivery).
+  (String, String) get _caption {
+    final rider = riderName ?? 'Delivery partner';
+    if (status == OrderStatus.delivered || stage == 'delivered') return ('Delivered', '$rider delivered your order');
+    if (status == OrderStatus.cancelled) return ('Order cancelled', 'This order will not be delivered');
+    if (status == OrderStatus.outForDelivery || stage == 'out_for_delivery') return ('Rider on the way', '$rider is heading to you');
+    if (stage == 'picked_up' || stage == 'reached_store') return ('At the store', '$rider is picking up your order');
+    if (riderName != null && riderName!.trim().isNotEmpty) return ('Partner assigned', '$rider is heading to the store');
+    return ('Preparing your order', 'Packing at the dark store');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1110,8 +1177,8 @@ class _RouteMap extends StatelessWidget {
                     ),
                     child: Text.rich(
                       TextSpan(children: [
-                        const TextSpan(text: 'Rider on the way', style: TextStyle(fontWeight: FontWeight.w800)),
-                        TextSpan(text: ' · ${riderName ?? "Delivery partner"} is heading to you'),
+                        TextSpan(text: _caption.$1, style: const TextStyle(fontWeight: FontWeight.w800)),
+                        TextSpan(text: ' · ${_caption.$2}'),
                       ]),
                       style: const TextStyle(fontSize: 13),
                     ),

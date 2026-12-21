@@ -49,3 +49,6 @@ app.*.map.json
 
 # DevTools
 devtools_options.yaml
+
+# Supabase CLI local link state
+supabase/.temp/

@@ -125,6 +125,79 @@ class InventoryException implements Exception {
         return const InventoryException('NO_CHANGE', 'That would not change the stock.');
       case 'STOCK_WRITE_FORBIDDEN':
         return const InventoryException('STOCK_WRITE_FORBIDDEN', 'Stock can only be changed through stock adjustments.');
+      // Order security (Phase 0)
+      case 'SIGN_IN_REQUIRED':
+        return const InventoryException('SIGN_IN_REQUIRED', 'Please sign in to continue.');
+      case 'NOT_YOUR_ORDER':
+        return const InventoryException('NOT_YOUR_ORDER', 'This order belongs to a different account.');
+      case 'CANCEL_WINDOW_CLOSED':
+        return const InventoryException('CANCEL_WINDOW_CLOSED',
+            'This order can no longer be cancelled here (60-second window passed). Please contact support.');
+      case 'NOT_ASSIGNED_TO_YOU':
+        return const InventoryException('NOT_ASSIGNED_TO_YOU', 'This order is not assigned to you.');
+      case 'ORDER_CLOSED':
+        return InventoryException(code, details ?? 'This order is already closed.');
+      case 'ORDER_FIELD_PROTECTED':
+        return InventoryException(code, details ?? 'That part of the order cannot be changed.');
+      case 'NOT_A_RIDER':
+        return InventoryException(code, details ?? 'This number is not registered as a Quick Basket delivery partner.');
+      // Ratings & reviews (Phase 1)
+      case 'REVIEW_NOT_ALLOWED':
+        return InventoryException(code, details ?? "This order can't be rated.");
+      case 'REVIEW_WINDOW_CLOSED':
+        return const InventoryException('REVIEW_WINDOW_CLOSED', 'Orders can be rated within 7 days of delivery.');
+      case 'REVIEW_LOCKED':
+        return const InventoryException('REVIEW_LOCKED', 'Reviews can be edited for 24 hours after you submit them.');
+      case 'INVALID_RATING':
+        return const InventoryException('INVALID_RATING', 'Choose 1 to 5 stars.');
+      case 'INVALID_TAG':
+        return const InventoryException('INVALID_TAG', "One of the feedback options isn't recognised.");
+      case 'NOT_IN_ORDER':
+        return InventoryException(code, details ?? 'You can only review products from this order.');
+      case 'REASON_REQUIRED':
+        return InventoryException(code, details ?? 'Give a reason for hiding this review.');
+      // Tips (Phase 2)
+      case 'INVALID_TIP':
+        return const InventoryException('INVALID_TIP', 'Tips are whole rupees from ₹1 to ₹500.');
+      case 'TIP_WINDOW_CLOSED':
+        return const InventoryException('TIP_WINDOW_CLOSED', 'Tips can be added within 48 hours of delivery.');
+      case 'TIP_ALREADY_PAID':
+        return const InventoryException('TIP_ALREADY_PAID', 'You have already tipped for this order.');
+      // Support tickets (Phase 3)
+      case 'INVALID_CATEGORY':
+        return const InventoryException('INVALID_CATEGORY', 'Choose what the problem is about.');
+      case 'MESSAGE_REQUIRED':
+        return const InventoryException('MESSAGE_REQUIRED', 'Write a message or add a photo.');
+      case 'MESSAGE_TOO_LONG':
+        return InventoryException(code, details ?? 'Keep the message under 2000 characters.');
+      case 'TICKET_NOT_FOUND':
+        return const InventoryException('TICKET_NOT_FOUND', 'This ticket could not be found.');
+      case 'NOT_SIGNED_IN':
+        return const InventoryException('NOT_SIGNED_IN', 'Please sign in to contact support.');
+      case 'NOT_ALLOWED':
+        return InventoryException(code, details ?? 'You are not allowed to do that.');
+      // Ticket resolutions
+      case 'ORDER_NOT_DELIVERED':
+        return InventoryException(code, details ?? 'Replacements and refunds can be given after the order is delivered.');
+      case 'QUANTITY_TOO_HIGH':
+        return InventoryException(code, details ?? 'That is more than can still be replaced or refunded.');
+      case 'REFUND_TOO_HIGH':
+        return InventoryException(code, details ?? 'Refunds cannot exceed what the customer paid.');
+      case 'REFUND_NOT_PENDING':
+        return InventoryException(code, details ?? 'This refund is not waiting to be paid.');
+      case 'REFERENCE_REQUIRED':
+        return InventoryException(code, details ?? 'Enter the UPI or bank transaction id of the payment you made.');
+      case 'REPLACEMENT_ORDER':
+        return InventoryException(code, details ?? 'This is a free replacement. Rate or tip on the original order instead.');
+      case 'RESOLUTION_NOT_FOUND':
+        return const InventoryException('RESOLUTION_NOT_FOUND', 'That replacement or refund could not be found.');
+      case 'TICKET_CLOSED':
+        return InventoryException(code, details ?? 'This ticket is closed.');
+      // Rider <-> customer chat (Phase 4)
+      case 'CHAT_CLOSED':
+        return InventoryException(code, details ?? 'This chat is closed.');
+      case 'RIDER_ALREADY_LINKED':
+        return InventoryException(code, details ?? 'This delivery partner is linked to another login. Contact the store.');
       default:
         return InventoryException(code, details ?? code);
     }
@@ -134,6 +207,17 @@ class InventoryException implements Exception {
     'INSUFFICIENT_STOCK', 'PRICE_CHANGED', 'BELOW_RESERVED', 'NOT_AUTHORISED', 'NOT_RETURNABLE',
     'NO_CHANGE', 'UNKNOWN_PRODUCT', 'INVALID_QUANTITY', 'INVALID_ADJUSTMENT', 'EMPTY_ORDER',
     'STOCK_WRITE_FORBIDDEN', 'VARIANT_REQUIRED', 'UNKNOWN_ORDER_ITEM', 'NO_ACTIVE_STORE',
+    'SIGN_IN_REQUIRED', 'NOT_YOUR_ORDER', 'CANCEL_WINDOW_CLOSED', 'NOT_ASSIGNED_TO_YOU', 'ORDER_CLOSED',
+    'ORDER_FIELD_PROTECTED', 'NOT_A_RIDER', 'RIDER_ALREADY_LINKED', 'ORDER_NOT_FOUND', 'INVALID_STAGE',
+    'INVALID_STATUS', 'UNKNOWN_RIDER',
+    'REVIEW_NOT_ALLOWED', 'REVIEW_WINDOW_CLOSED', 'REVIEW_LOCKED', 'INVALID_RATING', 'INVALID_TAG',
+    'NOT_IN_ORDER', 'REASON_REQUIRED', 'UNKNOWN_REVIEW', 'INVALID_KIND',
+    'INVALID_TIP', 'TIP_WINDOW_CLOSED', 'TIP_ALREADY_PAID', 'TIP_NOT_ALLOWED', 'TIP_PAYMENT_PENDING',
+    'INVALID_CATEGORY', 'MESSAGE_REQUIRED', 'MESSAGE_TOO_LONG', 'PHOTO_REQUIRED', 'ORDER_REQUIRED',
+    'INVALID_ATTACHMENT', 'TOO_MANY_TICKETS', 'TICKET_NOT_FOUND', 'TICKET_CLOSED', 'NOT_ALLOWED', 'SLOW_DOWN',
+    'INVALID_PRIORITY', 'NOT_SIGNED_IN', 'CHAT_CLOSED',
+    'ORDER_NOT_DELIVERED', 'QUANTITY_TOO_HIGH', 'REFUND_TOO_HIGH', 'REFUND_NOT_PENDING', 'RESOLUTION_NOT_FOUND',
+    'REFERENCE_REQUIRED', 'REPLACEMENT_ORDER',
   };
 
   static bool isInventoryCode(String message) => _codes.contains(message.trim());

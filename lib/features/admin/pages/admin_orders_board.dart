@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
 import '../../../shared_widgets/qb_ui.dart';
+import '../../../shared_widgets/replacement_tag.dart';
 import '../widgets/admin_orders_logic.dart';
 import '../widgets/admin_ui.dart';
 
@@ -311,7 +312,7 @@ class _AdminOrdersBoardState extends State<AdminOrdersBoard> {
       final o = newest.first;
       final count = o.items.fold<int>(0, (s, i) => s + i.quantity);
       title = 'New order ${o.orderNumber} ${qbAge(o.createdAt) == 'now' ? 'just arrived' : 'arrived ${qbAge(o.createdAt)} ago'}';
-      sub = '${widget.customerName(o)} · $count items · ${qbRupees(o.grandTotal)} · ${o.paymentMethod == 'cod' ? 'Cash on delivery' : 'UPI / Card'}';
+      sub = '${widget.customerName(o)} · $count items · ${qbRupees(o.grandTotal)} · ${o.paymentLabel}';
       bg = const Color(0xFFFFFBEB);
       border = AppColors.accentBorder;
       tile = const Color(0xFFB07A00);
@@ -500,6 +501,7 @@ class _AdminOrdersBoardState extends State<AdminOrdersBoard> {
               ),
             ],
           ),
+          ReplacementTag(o, padding: EdgeInsets.zero),
           const SizedBox(height: 8),
           Semantics(
             label: 'Progress: step ${stageIndex + 1} of 4',
@@ -544,7 +546,7 @@ class _AdminOrdersBoardState extends State<AdminOrdersBoard> {
               Text('$count items', style: const TextStyle(fontSize: 13, color: AppColors.textBody)),
               const Spacer(),
               QbPill(
-                label: isCod ? 'COD' : 'UPI',
+                label: o.isFreeOfCharge ? 'FREE' : (isCod ? 'COD' : 'UPI'),
                 background: isCod ? AppColors.accentLight : AppColors.infoLight,
                 foreground: isCod ? AppColors.accentInk : const Color(0xFF34479A),
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),

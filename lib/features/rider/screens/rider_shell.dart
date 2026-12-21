@@ -11,6 +11,7 @@ import 'earnings_screens.dart';
 import 'orders_screens.dart';
 import 'profile_screens.dart';
 import 'rider_login_screen.dart';
+import '../../order_chat/order_chat_widgets.dart';
 
 /// Main rider app shell: Home · Orders · Earnings · Profile.
 /// Owns live sync and pops up new delivery requests as they arrive.
@@ -445,6 +446,7 @@ class _NewRequestBanner extends StatelessWidget {
                 Text(
                   [
                     order.orderNumber,
+                    if (order.replacementLabel != null) order.replacementLabel!,
                     if (km != null) RiderFormat.km(km),
                     qbRupees(pay) + (order.tipAmount > 0 ? ' + ${qbRupees(order.tipAmount)} tip' : ''),
                   ].join(' · '),
@@ -593,7 +595,7 @@ class _PerformanceCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              metric(perf.rating.toStringAsFixed(1), 'Rating', perf.rating / 5, AppColors.accent),
+              metric(perf.ratingLabel, 'Rating', perf.hasRating ? perf.rating / 5 : null, AppColors.accent),
               metric(RiderFormat.pct(perf.acceptanceRate), 'Acceptance', perf.acceptanceRate, AppColors.primary),
               metric(RiderFormat.pct(perf.onTimeRate), 'On-time', perf.onTimeRate, AppColors.info),
               metric(RiderFormat.pct(perf.completionRate), 'Completion', perf.completionRate, AppColors.primaryAccent),
@@ -659,6 +661,10 @@ class _RiderNotificationsScreenState extends State<RiderNotificationsScreen> {
                       'delivered' => (Icons.task_alt_rounded, AppColors.primaryLight, AppColors.primaryDeep),
                       'cash' => (Icons.payments_outlined, AppColors.accentLight, AppColors.accentInk),
                       'cancelled' => (Icons.cancel_outlined, AppColors.errorLight, AppColors.error),
+                      'tip' => (Icons.volunteer_activism_rounded, AppColors.primaryLight, AppColors.primaryDeep),
+                      'rating' => (Icons.star_rounded, const Color(0xFFFFF4D1), const Color(0xFFB07D00)),
+                      'support' => (Icons.support_agent_rounded, AppColors.infoLight, AppColors.info),
+                      'chat' => (Icons.chat_bubble_outline_rounded, AppColors.primaryLight, AppColors.primaryDeep),
                       _ => (Icons.delivery_dining_rounded, AppColors.infoLight, AppColors.info),
                     };
                     final unread = i < _unreadCount;
@@ -666,7 +672,9 @@ class _RiderNotificationsScreenState extends State<RiderNotificationsScreen> {
                     return RCard(
                       color: unread ? AppColors.primaryTint : Colors.white,
                       padding: const EdgeInsets.all(14),
-                      onTap: order == null
+                      onTap: n.kind == 'chat' && n.orderId != null
+                          ? () => openOrderChat(context, orderId: n.orderId!, title: 'Customer')
+                          : order == null
                           ? null
                           : () => order.status == OrderStatus.delivered || order.status == OrderStatus.cancelled
                               ? Navigator.of(context).push(riderRoute(RiderOrderHistoryDetailScreen(orderId: order.id)))

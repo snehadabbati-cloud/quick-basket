@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../models/delivery_partner_model.dart';
 import '../../../models/order_model.dart';
+import '../../../models/review_models.dart';
+import '../../../models/tip_models.dart';
 import '../../../services/supabase_service.dart';
 import '../data/test_rider_fixtures.dart';
 
@@ -35,27 +38,48 @@ class EarningsSummary {
   final List<OrderModel> deliveries;
   final List<EarningsBucket> buckets;
   final int highlightIndex;
-  const EarningsSummary({required this.title, required this.deliveries, required this.buckets, required this.highlightIndex});
+  /// Tips customers paid after delivery in this period (from the server's
+  /// earnings ledger; checkout tips are already on the orders).
+  final List<EarningsLedgerEntry> afterDeliveryTips;
+
+  const EarningsSummary({
+    required this.title,
+    required this.deliveries,
+    required this.buckets,
+    required this.highlightIndex,
+    this.afterDeliveryTips = const [],
+  });
 
   int get count => deliveries.length;
   double get deliveryPay => count * DeliveryConfig.defaultPerDeliveryEarning;
-  double get tips => deliveries.fold(0.0, (s, o) => s + o.tipAmount);
+  double get checkoutTips => deliveries.fold(0.0, (s, o) => s + o.tipAmount);
+  double get tipsAfterDelivery => afterDeliveryTips.fold(0.0, (s, e) => s + e.amount);
+  double get tips => checkoutTips + tipsAfterDelivery;
+
+  /// Test Mode / simulated tips included in [tips] (not real money).
+  double get testTips => afterDeliveryTips.where((e) => !e.isRealMoney).fold(0.0, (s, e) => s + e.amount);
   double get total => deliveryPay + tips;
 }
 
 class RiderPerformance {
   final double rating;
+
+  /// False until customers have rated the rider at least once.
+  final bool hasRating;
   final int lifetimeDeliveries;
   final double? acceptanceRate;
   final double? onTimeRate;
   final double? completionRate;
   const RiderPerformance({
     required this.rating,
+    this.hasRating = true,
     required this.lifetimeDeliveries,
     this.acceptanceRate,
     this.onTimeRate,
     this.completionRate,
   });
+
+  String get ratingLabel => hasRating ? rating.toStringAsFixed(1) : 'New';
 }
 
 /// One entry in the rider's notification feed (derived from real order events).
@@ -63,7 +87,7 @@ class RiderNotification {
   final String title;
   final String body;
   final DateTime time;
-  final String kind; // 'request' | 'delivered' | 'cancelled' | 'cash'
+  final String kind; // 'request' | 'delivered' | 'cancelled' | 'cash' | 'tip' | 'rating' | 'support' | 'chat'
   final String? orderId;
   const RiderNotification(this.title, this.body, this.time, this.kind, {this.orderId});
 }
@@ -106,17 +130,42 @@ class RiderSession extends ChangeNotifier {
 
   RiderOtpRequest? _pendingLogin;
 
+  /// The Supabase login this rider session runs as (online only).
+  String? _authUserId;
+
+  /// Why the rider was signed out automatically; shown once on the login screen.
+  String? signedOutReason;
+
   Timer? _poll;
   int _syncUsers = 0;
   bool _refreshing = false;
   String _signature = '';
 
+  // Tips and ratings for the notification feed (fetched every 15 s, not every poll).
+  static Duration extrasInterval = const Duration(seconds: 15);
+  DateTime? _extrasFetchedAt;
+  List<RiderNotification> _tipNotes = const [];
+  List<RiderNotification> _ratingNotes = const [];
+  List<RiderNotification> _supportNotes = const [];
+
+  /// Tips paid after delivery (server ledger), for the earnings totals.
+  List<EarningsLedgerEntry> _afterDeliveryTips = const [];
+
+  /// Unread replies from the support team (Profile → Help & support).
+  final ValueNotifier<int> supportUnread = ValueNotifier<int>(0);
+
+  /// Unread customer chat messages on active deliveries (Phase 4).
+  final ValueNotifier<int> chatUnread = ValueNotifier<int>(0);
+  List<RiderNotification> _chatNotes = const [];
+
   SupabaseService get _svc => SupabaseService();
 
   /// Built-in test riders (fictional numbers, fixed OTP, no SMS) are allowed in
-  /// debug builds, or in any build run with --dart-define=ENABLE_TEST_RIDERS=true
-  /// (useful when the debug web server is too heavy for the machine).
-  static const bool _testRidersFlag = bool.fromEnvironment('ENABLE_TEST_RIDERS', defaultValue: true);
+  /// debug builds, or in a build run with --dart-define=ENABLE_TEST_RIDERS=true.
+  /// They are OFF in release builds by default. When Supabase is connected,
+  /// riders always sign in with real phone OTP (test numbers are configured
+  /// under Supabase Auth > Phone > Test OTPs), so the database knows who they are.
+  static const bool _testRidersFlag = bool.fromEnvironment('ENABLE_TEST_RIDERS', defaultValue: false);
   static bool get testRidersEnabled => kDebugMode || _testRidersFlag;
 
   static bool isTestRider(DeliveryPartnerModel r) =>
@@ -137,16 +186,36 @@ class RiderSession extends ChangeNotifier {
     if (digits.length != 10) {
       throw const RiderException('Enter a valid 10-digit mobile number.');
     }
-    final rider = await _svc.findDeliveryPartnerByPhone(digits);
+    final e164 = '+91$digits';
+    DeliveryPartnerModel? rider;
+    if (_svc.isInitialized) {
+      // Online: ask the database only whether the number is registered (the
+      // riders table itself is private until the rider has signed in).
+      try {
+        final found = await _svc.riderLookup(digits);
+        if (found.registered) {
+          rider = DeliveryPartnerModel(
+            id: '',
+            name: found.firstName ?? 'Partner',
+            phone: e164,
+            vehicleNumber: '',
+          );
+        }
+      } catch (_) {
+        throw const RiderException('Couldn\'t reach the server. Check your connection and try again.');
+      }
+    } else {
+      rider = await _svc.findDeliveryPartnerByPhone(digits);
+    }
     if (rider == null) {
       throw const RiderException('This number isn\'t registered as a Quick Basket delivery partner. Ask your store manager to add you.');
     }
-    final e164 = '+91$digits';
     if (isTestRider(rider) && !testRidersEnabled) {
       // Fixture numbers are fictional; never send them a real SMS.
       throw const RiderException('This is a built-in test rider, available only in debug builds or with ENABLE_TEST_RIDERS=true.');
     }
-    final useTestCode = testRidersEnabled && isTestRider(rider);
+    // The fixed test OTP only works offline; online, Supabase verifies the code.
+    final useTestCode = testRidersEnabled && isTestRider(rider) && !_svc.isInitialized;
     if (!useTestCode) {
       try {
         await _svc.sendOtp(phoneNumber: e164);
@@ -165,6 +234,7 @@ class RiderSession extends ChangeNotifier {
     final token = code.trim();
     if (token.length != 6) throw const RiderException('Enter the 6-digit OTP.');
 
+    var rider = pending.rider;
     if (pending.usesTestCode) {
       if (token != DeliveryConfig.debugTestRiderOtp) throw const RiderException('Incorrect OTP. Please try again.');
     } else if (_svc.isInitialized) {
@@ -177,13 +247,24 @@ class RiderSession extends ChangeNotifier {
       } catch (_) {
         throw const RiderException('Invalid or expired OTP. Please try again.');
       }
+      // The database links this verified login to the partner record.
+      try {
+        rider = await _svc.linkRiderAccount();
+      } catch (e) {
+        try {
+          await _svc.signOut();
+        } catch (_) {}
+        throw RiderException(e.toString());
+      }
     }
     // (Supabase not configured → offline dev mode, same as the customer app.)
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(sessionKey, pending.rider.id);
+    await prefs.setString(sessionKey, rider.id);
     _pendingLogin = null;
-    _rider = pending.rider;
+    _authUserId = _svc.isInitialized ? _svc.currentUser?.id : null;
+    signedOutReason = null;
+    _rider = rider;
     await refresh(force: true);
     return _rider!;
   }
@@ -194,6 +275,25 @@ class RiderSession extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final savedId = prefs.getString(sessionKey);
     if (savedId == null) return false;
+    if (_svc.isInitialized) {
+      // Online: a rider session is only valid with a live Supabase login that
+      // is linked to this partner record.
+      if (_svc.currentUser == null) {
+        await prefs.remove(sessionKey);
+        return false;
+      }
+      try {
+        final linked = await _svc.linkRiderAccount();
+        if (linked.id != savedId) await prefs.setString(sessionKey, linked.id);
+        _authUserId = _svc.currentUser?.id;
+        _rider = linked;
+        await refresh(force: true);
+        return true;
+      } catch (_) {
+        await prefs.remove(sessionKey);
+        return false;
+      }
+    }
     final riders = await _svc.getDeliveryPartners();
     final match = riders.where((r) => r.id == savedId).toList();
     if (match.isEmpty) {
@@ -227,10 +327,36 @@ class RiderSession extends ChangeNotifier {
       await _svc.signOut();
     } catch (_) {}
     _rider = null;
+    _authUserId = null;
     _orders = const [];
     _signature = '';
     notifyListeners();
     return null;
+  }
+
+  /// Online, every rider action runs as the signed-in Supabase user. The admin
+  /// panel and the rider app share that login within a browser tab, so if the
+  /// store manager (or anyone else) signs in, or the login expires, the database
+  /// no longer sees this rider. End the rider session instead of failing every
+  /// action (e.g. "Sign in as the delivery partner for this order").
+  bool get loginReplaced =>
+      _svc.isInitialized && _rider != null && _authUserId != null && _svc.currentUser?.id != _authUserId;
+
+  Future<bool> _endIfLoginReplaced() async {
+    if (!loginReplaced) return false;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(sessionKey);
+    // Not signOut(): the current login belongs to someone else (e.g. the admin).
+    signedOutReason = _svc.currentUser == null
+        ? 'Your login expired. Please log in again.'
+        : 'You were logged out because another account (for example the store admin) signed in in this '
+            'browser tab. Log in again. Tip: keep the admin panel in its own tab or an Incognito window.';
+    _rider = null;
+    _authUserId = null;
+    _orders = const [];
+    _signature = '';
+    notifyListeners();
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -243,6 +369,7 @@ class RiderSession extends ChangeNotifier {
     if (_syncUsers == 1) {
       _svc.ordersNotifier.addListener(_onExternalChange);
       _svc.ridersNotifier.addListener(_onExternalChange);
+      _svc.orderChatNotifier.addListener(_onChatChange);
       _poll = Timer.periodic(pollInterval, (_) => refresh());
     }
   }
@@ -255,15 +382,43 @@ class RiderSession extends ChangeNotifier {
       _poll = null;
       _svc.ordersNotifier.removeListener(_onExternalChange);
       _svc.ridersNotifier.removeListener(_onExternalChange);
+      _svc.orderChatNotifier.removeListener(_onChatChange);
     }
   }
 
   void _onExternalChange() => refresh();
 
+  /// A chat message arrived (Realtime): update badges and notifications now.
+  Future<void> _onChatChange() async {
+    if (_rider == null) return;
+    final before = chatUnread.value;
+    await _refreshChat();
+    if (chatUnread.value != before) notifyListeners();
+  }
+
+  Future<void> _refreshChat() async {
+    if (!_svc.supportAvailable) return;
+    try {
+      final list = await _svc.getMyOrderChatUnread();
+      _chatNotes = [
+        for (final u in list)
+          RiderNotification(
+            'Customer message${u.unread > 1 ? 's (${u.unread})' : ''} · ${u.orderNumber ?? 'Order'}',
+            u.lastMessage ?? 'New message',
+            u.lastAt,
+            'chat',
+            orderId: u.orderId,
+          ),
+      ];
+      chatUnread.value = list.fold<int>(0, (n, u) => n + u.unread);
+    } catch (_) {}
+  }
+
   /// Pulls the latest rider + orders. Notifies only when something changed.
   Future<void> refresh({bool force = false}) async {
     final current = _rider;
     if (current == null || (_refreshing && !force)) return;
+    if (await _endIfLoginReplaced()) return;
     _refreshing = true;
     try {
       final riders = await _svc.getDeliveryPartners();
@@ -301,7 +456,8 @@ class RiderSession extends ChangeNotifier {
       }
 
       if (_rider?.id != current.id) return; // logged out meanwhile
-      final sig = _signatureOf(rider, orders);
+      await _refreshExtras(rider.id, force: force);
+      final sig = '${_signatureOf(rider, orders)}|t${_tipNotes.length}:${_afterDeliveryTips.length}|r${_ratingNotes.length}|s${supportUnread.value}|c${chatUnread.value}';
       _rider = rider;
       _orders = orders;
       if (force || sig != _signature) {
@@ -383,12 +539,17 @@ class RiderSession extends ChangeNotifier {
       case RiderPeriod.day:
         const labels = ['6a', '8a', '10a', '12p', '2p', '4p', '6p', '8p'];
         final list = done.where((o) => _sameDay(_doneAt(o), now)).toList();
+        final tips = _afterDeliveryTips.where((e) => _sameDay(e.createdAt, now)).toList();
         final amounts = List<double>.filled(labels.length, 0);
         for (final o in list) {
           final slot = ((_doneAt(o).hour - 6) ~/ 2).clamp(0, labels.length - 1);
           amounts[slot] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[((e.createdAt.hour - 6) ~/ 2).clamp(0, labels.length - 1)] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: 'Today · ${_dm(now)}',
           deliveries: list,
           buckets: [for (int i = 0; i < labels.length; i++) EarningsBucket(labels[i], amounts[i])],
@@ -399,11 +560,16 @@ class RiderSession extends ChangeNotifier {
         final start = DateTime(now.year, now.month, now.day).subtract(Duration(days: now.weekday - 1));
         final end = start.add(const Duration(days: 7));
         final list = done.where((o) => !_doneAt(o).isBefore(start) && _doneAt(o).isBefore(end)).toList();
+        final tips = _afterDeliveryTips.where((e) => !e.createdAt.isBefore(start) && e.createdAt.isBefore(end)).toList();
         final amounts = List<double>.filled(7, 0);
         for (final o in list) {
           amounts[_doneAt(o).weekday - 1] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[e.createdAt.weekday - 1] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: '${_dm(start)} – ${_dm(end.subtract(const Duration(days: 1)))}',
           deliveries: list,
           buckets: [for (int i = 0; i < 7; i++) EarningsBucket(labels[i], amounts[i])],
@@ -411,13 +577,18 @@ class RiderSession extends ChangeNotifier {
         );
       case RiderPeriod.month:
         final list = done.where((o) => _doneAt(o).year == now.year && _doneAt(o).month == now.month).toList();
+        final tips = _afterDeliveryTips.where((e) => e.createdAt.year == now.year && e.createdAt.month == now.month).toList();
         final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
         final weeks = ((daysInMonth - 1) ~/ 7) + 1;
         final amounts = List<double>.filled(weeks, 0);
         for (final o in list) {
           amounts[(_doneAt(o).day - 1) ~/ 7] += earningFor(o);
         }
+        for (final e in tips) {
+          amounts[(e.createdAt.day - 1) ~/ 7] += e.amount;
+        }
         return EarningsSummary(
+          afterDeliveryTips: tips,
           title: '${_monthNames[now.month - 1]} ${now.year}',
           deliveries: list,
           buckets: [for (int i = 0; i < weeks; i++) EarningsBucket('W${i + 1}', amounts[i])],
@@ -443,6 +614,7 @@ class RiderSession extends ChangeNotifier {
         _terminal(o) && ((o.deliveryStage ?? 'assigned') != 'assigned' || o.status == OrderStatus.delivered)).length;
     return RiderPerformance(
       rating: r?.rating ?? 5.0,
+      hasRating: r?.hasRating ?? true,
       lifetimeDeliveries: r?.totalDeliveries ?? 0,
       acceptanceRate: decided == 0 ? null : accepted / decided,
       onTimeRate: delivered.isEmpty ? null : onTime / delivered.length,
@@ -475,8 +647,89 @@ class RiderSession extends ChangeNotifier {
       final last = codCollectedToday.map(_doneAt).reduce((a, b) => a.isAfter(b) ? a : b);
       list.add(RiderNotification('Hand over COD cash', '₹${codCashToday.round()} collected today — hand it over at the store before your shift ends.', last, 'cash'));
     }
+    list.addAll(_tipNotes);
+    list.addAll(_ratingNotes);
+    list.addAll(_supportNotes);
+    list.addAll(_chatNotes);
     list.sort((a, b) => b.time.compareTo(a.time));
     return list;
+  }
+
+  /// Tips (from the server's earnings ledger) and new customer ratings.
+  /// Ratings are not linked to an order or customer (Phase 1 privacy), so a
+  /// rating notification is created when the rider's rating count goes up.
+  Future<void> _refreshExtras(String riderId, {bool force = false}) async {
+    if (!_svc.isInitialized) return;
+    final now = clock();
+    if (!force && _extrasFetchedAt != null && now.difference(_extrasFetchedAt!) < extrasInterval) return;
+    _extrasFetchedAt = now;
+    try {
+      final ledger = await _svc.getMyRiderEarnings();
+      if (ledger != null) {
+        _afterDeliveryTips = ledger.entries.where((e) => e.entryType == 'post_delivery_tip').toList();
+        _tipNotes = [
+          for (final e in ledger.entries)
+            RiderNotification(
+              '${e.entryType == 'checkout_tip' ? 'Checkout tip' : 'Tip received'} · ₹${e.amount.round()}',
+              '${e.orderNumber ?? 'An order'}${e.isRealMoney ? '' : ' · ${TipModes.label(e.transactionMode)} — not real money'}',
+              e.createdAt,
+              'tip',
+            ),
+        ];
+      }
+      final fb = await _svc.getMyRiderFeedback();
+      if (fb != null) await _trackRatings(riderId, fb.ratingCount, fb.recent);
+      if (_svc.supportAvailable) {
+        final tickets = await _svc.getMySupportTickets();
+        _supportNotes = [
+          for (final t in tickets.where((t) => t.unread > 0))
+            RiderNotification('Support replied · ${t.number}', t.lastMessage ?? t.subject, t.lastActivity, 'support'),
+        ];
+        supportUnread.value = tickets.fold<int>(0, (n, t) => n + t.unread);
+      }
+      await _refreshChat();
+    } catch (_) {}
+  }
+
+  Future<void> _trackRatings(String riderId, int count, List<({int rating, List<String> tags, DateTime? date})> recent) async {
+    final prefs = await SharedPreferences.getInstance();
+    final countKey = 'qb_rider_rating_count_$riderId';
+    final notesKey = 'qb_rider_rating_notes_$riderId';
+    final seen = prefs.getInt(countKey);
+    final stored = <Map<String, dynamic>>[];
+    try {
+      stored.addAll((jsonDecode(prefs.getString(notesKey) ?? '[]') as List).map((e) => Map<String, dynamic>.from(e as Map)));
+    } catch (_) {}
+    if (seen == null || count > seen) {
+      // First run: show the recent ratings at their (date-only) time.
+      // Afterwards: the newly arrived ones, at the time they were noticed.
+      final fresh = seen == null ? recent : recent.take(count - seen).toList();
+      for (final r in fresh.reversed) {
+        stored.add({
+          'rating': r.rating,
+          'tags': r.tags,
+          'time': (seen == null ? (r.date ?? clock()) : clock()).toIso8601String(),
+        });
+      }
+      while (stored.length > 20) {
+        stored.removeAt(0);
+      }
+      await prefs.setString(notesKey, jsonEncode(stored));
+      await prefs.setInt(countKey, count);
+    } else if (count < seen) {
+      await prefs.setInt(countKey, count); // a review was hidden by staff
+    }
+    _ratingNotes = [
+      for (final n in stored)
+        RiderNotification(
+          'New rating · ${n['rating']}★',
+          (n['tags'] as List?)?.isNotEmpty == true
+              ? (n['tags'] as List).map((t) => RiderReviewTags.label('$t')).join(', ')
+              : 'A customer rated your delivery',
+          DateTime.tryParse(n['time'] as String? ?? '') ?? clock(),
+          'rating',
+        ),
+    ];
   }
 
   int get unreadNotifications {
@@ -551,11 +804,15 @@ class RiderSession extends ChangeNotifier {
     return res;
   }
 
-  Future<void> reportIssue(OrderModel o, String reason, String? note) async {
+  /// Flags the order for the store and (when online) opens a support ticket.
+  /// Returns the ticket number, if one was opened.
+  Future<String?> reportIssue(OrderModel o, String reason, String? note, {String? category}) async {
     final r = _requireRider();
-    final ok = await _svc.reportDeliveryIssue(orderId: o.id, riderId: r.id, reason: reason, note: note);
+    final ok = await _svc.reportDeliveryIssue(orderId: o.id, riderId: r.id, reason: reason, note: note, category: category);
     if (!ok) throw const RiderException('You are not assigned to this delivery.');
+    final ticket = _svc.lastIssueTicketNumber;
     await refresh(force: true);
+    return ticket;
   }
 
   // ---------------------------------------------------------------------------
@@ -603,7 +860,10 @@ class RiderSession extends ChangeNotifier {
     if (_syncUsers > 0) {
       _svc.ordersNotifier.removeListener(_onExternalChange);
       _svc.ridersNotifier.removeListener(_onExternalChange);
+      _svc.orderChatNotifier.removeListener(_onChatChange);
     }
+    _chatNotes = const [];
+    chatUnread.value = 0;
     _syncUsers = 0;
     _rider = null;
     _orders = const [];

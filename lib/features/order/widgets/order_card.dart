@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
+import '../../../models/resolution_models.dart';
+import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../screens/order_tracking_screen.dart';
+import 'order_resolutions.dart';
+import 'order_timeline.dart';
+import 'rate_order_sheet.dart';
+import 'tip_rider_card.dart';
+import '../../support/support_widgets.dart';
 
 /// Order history card (PRD 4.10): number, date, status pill, item thumbnails,
 /// total and actions — Track order (active) or View details + Reorder (past).
@@ -11,12 +18,31 @@ class OrderCard extends StatelessWidget {
   final VoidCallback onReorder;
   final VoidCallback? onTrack;
 
+  /// Replacements sent for this order, shown inside it.
+  final List<OrderModel> replacements;
+  final void Function(OrderModel replacement)? onTrackReplacement;
+
   const OrderCard({
     super.key,
     required this.order,
     required this.onReorder,
     this.onTrack,
+    this.replacements = const [],
+    this.onTrackReplacement,
   });
+
+  void _trackReplacement(BuildContext context, OrderModel r) {
+    if (onTrackReplacement != null) {
+      onTrackReplacement!(r);
+    } else {
+      Navigator.push(context, MaterialPageRoute(builder: (_) => OrderTrackingScreen(order: r)));
+    }
+  }
+
+  /// The number the customer knows: the order they placed.
+  String get _customerNumber => _number(order.originalOrderNumber ?? order.orderNumber);
+
+  String get _title => order.isReplacement ? 'Replacement for order $_customerNumber' : 'Order $_customerNumber';
 
   bool get _isActive => order.status != OrderStatus.delivered && order.status != OrderStatus.cancelled;
 
@@ -39,13 +65,13 @@ class OrderCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Order ${_number(order.orderNumber)}', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+                    Text(_title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
                     const SizedBox(height: 2),
                     Text(qbFriendlyDate(order.createdAt), style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
                   ],
                 ),
               ),
-              QbPill(label: order.status.displayName, background: style.background, foreground: style.foreground),
+              QbPill(label: order.isReplacement ? replacementStatusLabel(order.status) : order.status.displayName, background: style.background, foreground: style.foreground),
             ],
           ),
           const SizedBox(height: 12),
@@ -82,6 +108,11 @@ class OrderCard extends StatelessWidget {
               ],
             ),
           ),
+          OrderResolutionSummary(
+            orderId: order.id,
+            replacements: replacements,
+            onTrack: (r) => _trackReplacement(context, r),
+          ),
           const SizedBox(height: 12),
           if (_isActive)
             ElevatedButton.icon(
@@ -101,8 +132,8 @@ class OrderCard extends StatelessWidget {
                     child: const Text('View details'),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
+                if (!order.isReplacement) const SizedBox(width: 8),
+                if (!order.isReplacement) Expanded(
                   child: OutlinedButton(
                     onPressed: onReorder,
                     style: OutlinedButton.styleFrom(
@@ -151,10 +182,10 @@ class OrderCard extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: Text('Order ${_number(order.orderNumber)}',
+                      child: Text(_title,
                           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
                     ),
-                    QbPill(label: order.status.displayName, background: style.background, foreground: style.foreground),
+                    QbPill(label: order.isReplacement ? replacementStatusLabel(order.status) : order.status.displayName, background: style.background, foreground: style.foreground),
                   ],
                 ),
                 const SizedBox(height: 4),
@@ -213,20 +244,50 @@ class OrderCard extends StatelessWidget {
                     Text('₹${order.grandTotal.toStringAsFixed(0)}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
                   ],
                 ),
+                _refundedLine(),
                 const SizedBox(height: 4),
                 Text(
-                  'Paid via ${order.paymentMethod == 'cod' ? 'Cash on Delivery' : 'UPI / Card'}',
+                  order.isFreeOfCharge ? 'Free replacement from support' : 'Paid via ${order.paymentLabel}',
                   style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
+                OrderResolutionSection(
+                  orderId: order.id,
+                  orderNumber: _customerNumber,
+                  replacements: replacements,
+                  onTrack: (r) {
+                    Navigator.pop(ctx);
+                    _trackReplacement(context, r);
+                  },
+                ),
+                // Rating and tipping stay on the order the customer placed.
+                if (order.status == OrderStatus.delivered && !order.isReplacement) ...[
+                  // Rate the delivery and tip the rider here too, not only on the tracking screen.
+                  const SizedBox(height: 16),
+                  OrderRatingCard(order: order),
+                  const SizedBox(height: 12),
+                  PostDeliveryTipCard(order: order),
+                ],
                 const SizedBox(height: 18),
-                ElevatedButton(
+                OutlinedButton.icon(
                   onPressed: () {
                     Navigator.pop(ctx);
-                    onReorder();
+                    CustomerSupport.openForOrder(context, orderId: order.id, orderNumber: _customerNumber);
                   },
-                  style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                  child: const Text('Reorder these items'),
+                  icon: const Icon(Icons.support_agent_rounded, size: 18),
+                  label: const Text('Get help with this order'),
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(46)),
                 ),
+                if (!order.isReplacement) ...[
+                  const SizedBox(height: 10),
+                  ElevatedButton(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      onReorder();
+                    },
+                    style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                    child: const Text('Reorder these items'),
+                  ),
+                ],
               ],
             ),
           ),
@@ -234,6 +295,26 @@ class OrderCard extends StatelessWidget {
       },
     );
   }
+
+  /// "Refunded" is in the bill only for refunds that were actually paid.
+  Widget _refundedLine() => ValueListenableBuilder<Map<String, List<OrderRefund>>>(
+        valueListenable: SupabaseService().orderRefundsNotifier,
+        builder: (context, all, _) {
+          final paid = (all[order.id] ?? const <OrderRefund>[]).where((r) => r.isRefunded);
+          if (paid.isEmpty) return const SizedBox.shrink();
+          final total = paid.fold<int>(0, (s, r) => s + r.amountPaise);
+          return Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              children: [
+                const Expanded(child: Text('Refunded', style: TextStyle(fontSize: 13, color: AppColors.textBody))),
+                Text('−${rupeesFromPaise(total)}',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.primaryDeep)),
+              ],
+            ),
+          );
+        },
+      );
 
   Widget _billRow(String label, double value, {bool freeIfZero = false}) {
     return Padding(

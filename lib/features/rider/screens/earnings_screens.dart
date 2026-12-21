@@ -5,6 +5,7 @@ import '../../../models/order_model.dart';
 import '../../../shared_widgets/qb_ui.dart';
 import '../controllers/rider_session.dart';
 import '../widgets/rider_ui.dart';
+import '../widgets/tips_ledger_card.dart';
 import 'orders_screens.dart';
 import 'rider_login_screen.dart';
 
@@ -82,12 +83,20 @@ class _RiderEarningsTabState extends State<RiderEarningsTab> {
                   children: [
                     _row(Icons.delivery_dining_outlined, 'Delivery pay', '${e.count} × ${qbRupees(DeliveryConfig.defaultPerDeliveryEarning)}', qbRupees(e.deliveryPay)),
                     const Divider(height: 18),
-                    _row(Icons.volunteer_activism_outlined, 'Customer tips', '100% goes to you', qbRupees(e.tips)),
+                    _row(
+                        Icons.volunteer_activism_outlined,
+                        'Customer tips',
+                        e.testTips > 0
+                            ? '100% goes to you · incl. ${qbRupees(e.testTips)} Test Mode (not real money)'
+                            : '100% goes to you',
+                        qbRupees(e.tips)),
                     const Divider(height: 18),
                     _row(Icons.account_balance_wallet_outlined, 'Total earnings', '', qbRupees(e.total), bold: true),
                   ],
                 ),
               ),
+              const RSectionTitle('Tips ledger'),
+              const RiderTipsLedgerCard(),
               const SizedBox(height: 12),
               Row(
                 children: [

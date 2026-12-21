@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import '../core/utils/db_time.dart';
 
 /// Operational availability status for a Delivery Partner
 enum DeliveryPartnerStatus {
@@ -58,6 +59,10 @@ class DeliveryPartnerModel {
   final double currentLatitude;
   final double currentLongitude;
   final double rating;
+
+  /// Number of customer ratings behind [rating]. Null for offline demo riders
+  /// (whose sample rating is shown as-is).
+  final int? ratingCount;
   final int totalDeliveries;
   final String? activeOrderId;
   final DateTime createdAt;
@@ -75,11 +80,18 @@ class DeliveryPartnerModel {
     this.currentLatitude = 17.5186,
     this.currentLongitude = 78.3845,
     this.rating = 5.0,
+    this.ratingCount,
     this.totalDeliveries = 0,
     this.activeOrderId,
     DateTime? createdAt,
     this.updatedAt,
   }) : createdAt = createdAt ?? DateTime.now();
+
+  /// False until customers have rated this partner at least once.
+  bool get hasRating => ratingCount == null || ratingCount! > 0;
+
+  /// "4.7", or "New" when there are no ratings yet.
+  String get ratingLabel => hasRating ? rating.toStringAsFixed(1) : 'New';
 
   bool get isOnline => status == DeliveryPartnerStatus.online;
   bool get isOffline => status == DeliveryPartnerStatus.offline;
@@ -99,15 +111,12 @@ class DeliveryPartnerModel {
       status: DeliveryPartnerStatusExtension.fromString(json['status'] as String?),
       currentLatitude: (json['current_lat'] as num?)?.toDouble() ?? 17.5186,
       currentLongitude: (json['current_lng'] as num?)?.toDouble() ?? 78.3845,
-      rating: (json['rating'] as num?)?.toDouble() ?? 5.0,
+      rating: (json['rating'] as num?)?.toDouble() ?? (json.containsKey('rating_count') ? 0.0 : 5.0),
+      ratingCount: (json['rating_count'] as num?)?.toInt(),
       totalDeliveries: (json['total_deliveries'] as num?)?.toInt() ?? 0,
       activeOrderId: json['active_order_id'] as String?,
-      createdAt: json['created_at'] != null
-          ? DateTime.tryParse(json['created_at'] as String) ?? DateTime.now()
-          : DateTime.now(),
-      updatedAt: json['updated_at'] != null
-          ? DateTime.tryParse(json['updated_at'] as String)
-          : null,
+      createdAt: parseDbTime(json['created_at']) ?? DateTime.now(),
+      updatedAt: parseDbTime(json['updated_at']),
     );
   }
 
@@ -124,10 +133,11 @@ class DeliveryPartnerModel {
       'current_lat': currentLatitude,
       'current_lng': currentLongitude,
       'rating': rating,
+      if (ratingCount != null) 'rating_count': ratingCount,
       'total_deliveries': totalDeliveries,
       if (activeOrderId != null) 'active_order_id': activeOrderId,
-      'created_at': createdAt.toIso8601String(),
-      if (updatedAt != null) 'updated_at': updatedAt!.toIso8601String(),
+      'created_at': dbTime(createdAt),
+      if (updatedAt != null) 'updated_at': dbTime(updatedAt!),
     };
   }
 
@@ -143,6 +153,7 @@ class DeliveryPartnerModel {
     double? currentLatitude,
     double? currentLongitude,
     double? rating,
+    int? ratingCount,
     int? totalDeliveries,
     String? activeOrderId,
     DateTime? createdAt,
@@ -163,6 +174,7 @@ class DeliveryPartnerModel {
       currentLatitude: currentLatitude ?? this.currentLatitude,
       currentLongitude: currentLongitude ?? this.currentLongitude,
       rating: rating ?? this.rating,
+      ratingCount: ratingCount ?? this.ratingCount,
       totalDeliveries: totalDeliveries ?? this.totalDeliveries,
       activeOrderId: clearActiveOrder ? activeOrderId : (activeOrderId ?? this.activeOrderId),
       createdAt: createdAt ?? this.createdAt,

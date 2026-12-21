@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>QuickBasket uses the camera so you can photograph a damaged or wrong item for support.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>QuickBasket lets you choose a photo to attach to a support ticket or a document.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

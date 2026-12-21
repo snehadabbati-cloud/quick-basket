@@ -3,7 +3,11 @@ import 'package:flutter/material.dart';
 import '../../../core/config/delivery_config.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../models/order_model.dart';
+import '../../../services/supabase_service.dart';
 import '../../../shared_widgets/qb_ui.dart';
+import '../../../shared_widgets/replacement_tag.dart';
+import '../../order_chat/order_chat_widgets.dart';
+import '../../order_chat/private_contact_sheet.dart';
 import '../controllers/rider_session.dart';
 import '../widgets/rider_helpers.dart';
 import '../widgets/rider_ui.dart';
@@ -18,6 +22,37 @@ void openDeliveryStage(BuildContext context, OrderModel order) {
     _ => CustomerDeliveryScreen(orderId: order.id),
   };
   Navigator.of(context).push(riderRoute(page));
+}
+
+/// Phase 5: the rider never sees or dials the customer's number. "Call"
+/// offers the in-app chat, the store's support line, or "Customer not
+/// responding" (alerts the store, which calls the customer).
+Future<void> contactCustomer(BuildContext context, OrderModel o) async {
+  final choice = await showPrivateContactSheet(
+    context,
+    otherLabel: 'customer',
+    canChat: SupabaseService().isDatabaseOrder(o.id),
+    offerNotResponding: true,
+  );
+  if (!context.mounted || choice == null) return;
+  switch (choice) {
+    case 'chat':
+      await openOrderChat(context, orderId: o.id, title: 'Customer');
+    case 'store':
+      await RiderIntents.callStore(context);
+    case 'not_responding':
+      try {
+        final ticket = await RiderSession().reportIssue(o, 'Customer not responding',
+            'Customer not answering chat. Please call them.', category: 'customer_unreachable');
+        if (context.mounted) {
+          riderToast(context, ticket != null
+              ? 'Store alerted ($ticket). They will call the customer. Wait at the location.'
+              : 'Store alerted. They will call the customer.');
+        }
+      } catch (e) {
+        if (context.mounted) riderToast(context, '$e');
+      }
+  }
 }
 
 void _replace(BuildContext context, Widget page) => Navigator.of(context).pushReplacement(riderRoute(page));
@@ -91,7 +126,10 @@ AppBar _flowAppBar(BuildContext context, String title, OrderModel order) => AppB
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title),
-          Text(order.orderNumber, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
+          Text([order.orderNumber, if (order.replacementLabel != null) order.replacementLabel!].join(' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w600)),
         ],
       ),
       actions: [
@@ -292,7 +330,7 @@ class _NewDeliveryRequestScreenState extends State<NewDeliveryRequestScreen> {
                   const SizedBox(width: 8),
                   Expanded(child: _chip(Icons.schedule_rounded, eta != null ? '~$eta min' : '${o.estimatedDeliveryMinutes} min ETA')),
                   const SizedBox(width: 8),
-                  Expanded(child: _chip(Icons.payments_outlined, o.isCod ? 'COD ${qbRupees(o.grandTotal)}' : 'Prepaid')),
+                  Expanded(child: _chip(Icons.payments_outlined, o.isCod ? 'COD ${qbRupees(o.grandTotal)}' : (o.isFreeOfCharge ? 'Free' : 'Prepaid'))),
                 ],
               ),
               const SizedBox(height: 8),
@@ -502,7 +540,7 @@ class RiderOrderDetailsScreen extends StatelessWidget {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            d.isCod ? 'Cash on delivery — collect ${qbRupees(d.grandTotal)} from customer' : 'Paid online — do not collect cash',
+                            d.isCod ? 'Cash on delivery — collect ${qbRupees(d.grandTotal)} from customer' : (d.isFreeOfCharge ? 'Free replacement — do not collect cash' : 'Paid online — do not collect cash'),
                             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: d.isCod ? AppColors.accentInk : AppColors.primaryDeep),
                           ),
                         ),
@@ -653,6 +691,7 @@ class StorePickupScreen extends StatelessWidget {
                     child: Text(o.orderNumber,
                         style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, letterSpacing: 1, color: AppColors.primaryDark)),
                   ),
+                  ReplacementTag(o),
                 ],
               ),
             ),
@@ -661,7 +700,7 @@ class StorePickupScreen extends StatelessWidget {
               children: [
                 Expanded(child: _pickupFact(Icons.shopping_basket_outlined, 'Items', _itemCount(o) > 0 ? '${_itemCount(o)}' : '—')),
                 const SizedBox(width: 10),
-                Expanded(child: _pickupFact(Icons.payments_outlined, o.isCod ? 'Collect (COD)' : 'Payment', o.isCod ? qbRupees(o.grandTotal) : 'Prepaid')),
+                Expanded(child: _pickupFact(Icons.payments_outlined, o.isCod ? 'Collect (COD)' : 'Payment', o.isCod ? qbRupees(o.grandTotal) : (o.isFreeOfCharge ? 'Free' : 'Prepaid'))),
                 const SizedBox(width: 10),
                 Expanded(child: _pickupFact(Icons.schedule_rounded, 'Ordered', qbTime(o.createdAt))),
               ],
@@ -926,11 +965,19 @@ class CustomerDeliveryScreen extends StatelessWidget {
                             RRoundAction(
                               icon: Icons.call_rounded,
                               label: 'Call',
-                              onTap: () => c.phone != null
-                                  ? RiderIntents.call(context, c.phone)
-                                  : RiderIntents.callStore(context),
+                              onTap: () => contactCustomer(context, o),
                             ),
-                            RRoundAction(icon: Icons.sms_outlined, label: 'Message', onTap: () => RiderIntents.sms(context, c.phone)),
+                            // Phase 4: in-app chat (no phone numbers exchanged) for online orders.
+                            if (SupabaseService().isDatabaseOrder(o.id))
+                              OrderChatButton(
+                                orderId: o.id,
+                                title: c.name,
+                                builder: (context, onTap, unread) => RRoundAction(
+                                  icon: Icons.chat_bubble_outline_rounded,
+                                  label: unread > 0 ? 'Chat ($unread)' : 'Chat',
+                                  onTap: onTap,
+                                ),
+                              ),
                             RRoundAction(
                               icon: Icons.navigation_rounded,
                               label: 'Navigate',
@@ -938,10 +985,9 @@ class CustomerDeliveryScreen extends StatelessWidget {
                             ),
                           ],
                         ),
-                        if (c.phone == null)
-                          const Padding(
+                        const Padding(
                             padding: EdgeInsets.only(top: 6),
-                            child: Text('Customer number isn\'t shared — calls go to store support.',
+                            child: Text('Phone numbers stay private. Chat with the customer or call the store.',
                                 textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
                           ),
                         const Divider(height: 24),
@@ -1081,12 +1127,7 @@ class MapNavigationScreen extends StatelessWidget {
                           RRoundAction(
                             icon: Icons.call_rounded,
                             label: toStore ? 'Store' : 'Call',
-                            onTap: () async {
-                              if (toStore) return RiderIntents.callStore(context);
-                              final c = await CustomerContact.load(o);
-                              if (!context.mounted) return;
-                              c.phone != null ? RiderIntents.call(context, c.phone) : RiderIntents.callStore(context);
-                            },
+                            onTap: () => toStore ? RiderIntents.callStore(context) : contactCustomer(context, o),
                           ),
                         ],
                       ),
@@ -1404,6 +1445,11 @@ class DeliveryIssueScreen extends StatefulWidget {
   static const int otpLocked = 3;
   static const int missingItems = 4;
 
+  /// Support ticket category for each entry of [issues] (same order).
+  static const issueCategories = [
+    'customer_unreachable', 'wrong_address', 'customer_refused', 'otp_problem', 'items_problem', 'vehicle_breakdown',
+  ];
+
   static const issues = [
     (Icons.phone_disabled_rounded, 'Customer not reachable', 'Called several times, no answer'),
     (Icons.wrong_location_outlined, 'Wrong / incomplete address', 'Unable to locate the address'),
@@ -1431,10 +1477,15 @@ class _DeliveryIssueScreenState extends State<DeliveryIssueScreen> {
   Future<void> _submit(OrderModel o) async {
     setState(() => _busy = true);
     await _guard(context, () async {
-      await RiderSession().reportIssue(o, DeliveryIssueScreen.issues[_sel!].$2, _note.text);
+      final ticket = await RiderSession().reportIssue(o, DeliveryIssueScreen.issues[_sel!].$2, _note.text,
+          category: DeliveryIssueScreen.issueCategories[_sel!]);
       if (!mounted) return;
       _home(context);
-      riderToast(context, 'Issue reported. The store team has been notified.');
+      riderToast(
+          context,
+          ticket == null
+              ? 'Issue reported. The store team has been notified.'
+              : 'Issue reported (ticket $ticket). Follow replies in Profile → Help & support.');
     });
     if (mounted) setState(() => _busy = false);
   }
