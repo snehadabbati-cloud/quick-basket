@@ -155,7 +155,10 @@ class _AssignRiderDialogState extends State<AssignRiderDialog> {
           }
         } else {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Failed to assign order. Please try again.'), backgroundColor: AppColors.error),
+            SnackBar(
+              content: Text(SupabaseService().lastAssignError ?? 'Failed to assign order. Please try again.'),
+              backgroundColor: AppColors.error,
+            ),
           );
         }
       }

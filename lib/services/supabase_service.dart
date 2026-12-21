@@ -135,11 +135,8 @@ class SupabaseService {
 
   /// Initialize Supabase client
   Future<void> initialize() async {
-    if (_localOrders.isEmpty) {
-      _seedSampleOrder('00000000-0000-0000-0000-000000000000');
-    }
-
     if (!SupabaseConfig.isConfigured) {
+      _seedSampleOrder('00000000-0000-0000-0000-000000000000');
       debugPrint('[SupabaseService] Supabase credentials not configured. Running in offline/dev mode.');
       return;
     }
@@ -154,10 +151,12 @@ class SupabaseService {
         ),
       );
       _isInitialized = true;
+      await _removeSampleOrders();
       debugPrint('[SupabaseService] Supabase successfully connected: ${SupabaseConfig.supabaseUrl}');
       _subscribeInventoryRealtime();
     } catch (e) {
       debugPrint('[SupabaseService] Error initializing Supabase: $e');
+      _seedSampleOrder('00000000-0000-0000-0000-000000000000');
     }
   }
 
@@ -1318,6 +1317,7 @@ class SupabaseService {
           final mapCopy = Map<String, dynamic>.from(map);
           mapCopy['delivery_instructions'] = cleanInstructions;
           final order = OrderModel.fromJson(mapCopy, items: items);
+          if (_isInitialized && _isSampleOrder(order.id)) continue;
           final cleanNum = order.orderNumber.replaceAll('#', '').trim();
           final idx = _localOrders.indexWhere((o) {
             final oClean = o.orderNumber.replaceAll('#', '').trim();
@@ -1705,8 +1705,30 @@ class SupabaseService {
     return (items, cleanInstructions.isEmpty ? null : cleanInstructions);
   }
 
+  static bool _isSampleOrder(Object? id) => id.toString().startsWith('sample-order-');
+
+  /// The sample orders do not exist in the database, so with a live database
+  /// they are removed, including copies saved in this browser earlier.
+  Future<void> _removeSampleOrders() async {
+    final before = _localOrders.length;
+    _localOrders.removeWhere((o) => _isSampleOrder(o.id));
+    if (_localOrders.length != before) _notifyOrdersChanged();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final raw = prefs.getString('qb_custom_orders_json');
+      if (raw == null || raw.isEmpty) return;
+      final saved = jsonDecode(raw) as List<dynamic>;
+      final real = saved.where((o) => !_isSampleOrder((o as Map)['id'])).toList();
+      if (real.length != saved.length) await prefs.setString('qb_custom_orders_json', jsonEncode(real));
+    } catch (e) {
+      debugPrint('[SupabaseService] Error removing sample orders: $e');
+    }
+  }
+
+  /// Offline demo mode only.
   void _seedSampleOrder(String userId) {
-    if (_localOrders.isNotEmpty) return;
+    if (_isInitialized || _localOrders.isNotEmpty) return;
     try {
       final products = MockDataService.products;
       if (products.isEmpty) return;
@@ -3371,11 +3393,17 @@ class SupabaseService {
     return true;
   }
 
-  /// Assign an order to a delivery partner
+  /// Why the last [assignRiderToOrder] returned false.
+  String? lastAssignError;
+
+  /// Assign an order to a delivery partner. Returns false (with
+  /// [lastAssignError] set) and changes nothing when the database does not
+  /// save it: the rider app only sees what the database has.
   Future<bool> assignRiderToOrder({
     required String orderId,
     required String riderId,
   }) async {
+    lastAssignError = null;
     final riders = await getDeliveryPartners();
     final rider = riders.firstWhere(
       (r) => r.id == riderId,
@@ -3408,10 +3436,20 @@ class SupabaseService {
     }
     if (orderIdx == -1) {
       debugPrint('[SupabaseService] assignRiderToOrder: order $orderId not found');
+      lastAssignError = 'This order was not found. Refresh and try again.';
       return false;
     }
 
     final now = DateTime.now();
+
+    // 0. Save to the database first; if it refuses, nothing changes here.
+    String? dbOrderId;
+    if (_isInitialized) {
+      dbOrderId = await _writeAssignmentToDb(cleanId, rider, now);
+      if (dbOrderId == null) return false;
+      // The list may have been refreshed while waiting for the database.
+      orderIdx = _localOrders.indexWhere(matches);
+    }
 
     // 1. Update order locally
     String? previousRiderId;
@@ -3448,39 +3486,59 @@ class SupabaseService {
       _notifyRidersChanged();
     }
 
-    if (_isInitialized) {
+    if (dbOrderId != null) {
       try {
-        final updateMap = {
-          'order_status': 'partner_assigned',
-          // rider_id is a FK to delivery_partners(id); local-only riders have
-          // non-UUID ids and would make the whole update fail.
-          if (_isUuid(rider.id)) 'rider_id': rider.id,
-          'rider_name': rider.name,
-          // The rider's real number is never stored on the order: customers
-          // can read their order, and calls go through masking / support.
-          'rider_phone': null,
-          'rider_vehicle': rider.vehicleNumber,
-          'delivery_stage': 'assigned',
-          'assigned_at': dbTime(now),
-          'updated_at': dbTime(now),
-        };
-
-        if (_isUuid(cleanId)) {
-          await client.from('orders').update(updateMap).eq('id', cleanId);
-        } else {
-          await client.from('orders').update(updateMap).or('order_number.eq.$cleanId,order_number.eq.#$cleanId');
-        }
-
         await client.from('delivery_partners').update({
           'status': 'busy',
-          'active_order_id': cleanId,
+          'active_order_id': dbOrderId,
           'updated_at': dbTime(now),
         }).eq('id', rider.id);
       } catch (e) {
-        debugPrint('[SupabaseService] Error assigning rider in DB: $e');
+        // The order itself is saved, so the rider still receives it.
+        debugPrint('[SupabaseService] Error marking rider busy in DB: $e');
       }
     }
     return true;
+  }
+
+  /// Saves the assignment on the order row. Returns the order's database id,
+  /// or null with [lastAssignError] set when it was not saved.
+  Future<String?> _writeAssignmentToDb(String cleanId, DeliveryPartnerModel rider, DateTime now) async {
+    if (!_isUuid(rider.id)) {
+      lastAssignError = 'Could not assign: ${rider.name} is not registered in the database.';
+      return null;
+    }
+    try {
+      final update = client.from('orders').update({
+        'order_status': 'partner_assigned',
+        'rider_id': rider.id,
+        'rider_name': rider.name,
+        // The rider's real number is never stored on the order: customers
+        // can read their order, and calls go through masking / support.
+        'rider_phone': null,
+        'rider_vehicle': rider.vehicleNumber,
+        'delivery_stage': 'assigned',
+        'assigned_at': dbTime(now),
+        'updated_at': dbTime(now),
+      });
+      final rows = await (_isUuid(cleanId)
+              ? update.eq('id', cleanId)
+              : update.or('order_number.eq.$cleanId,order_number.eq.#$cleanId'))
+          .select('id');
+      // An update that matches no row is not an error for the database.
+      if (rows.isEmpty) {
+        lastAssignError = 'Could not assign the rider: this order is not in the database, or your account cannot change it.';
+        return null;
+      }
+      return rows.first['id'] as String;
+    } on PostgrestException catch (e) {
+      debugPrint('[SupabaseService] Assignment refused: ${e.message} ${e.details}');
+      lastAssignError = _orderError(e)?.message ?? 'Could not assign the rider. The database did not accept it.';
+    } catch (e) {
+      debugPrint('[SupabaseService] Error assigning rider in DB: $e');
+      lastAssignError = 'Could not assign the rider: the server could not be reached. Please try again.';
+    }
+    return null;
   }
 
   /// Update rider delivery stage (e.g. accepted, reached_store, picked_up, out_for_delivery)
